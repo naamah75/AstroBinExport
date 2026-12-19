@@ -2,14 +2,14 @@
 #feature-id Utilities > AstroBin Export
 #feature-icon AstroBinExport.svg
 #feature-info Esporta la scheda AstroBin, le acquisizioni CSV e i dati di ripresa e guida.
-#define VERSION "1.2.2"
+#define VERSION "1.2.3"
 #include <pjsr/StdButton.jsh>
 #include <pjsr/StdIcon.jsh>
 
 (function () {
 "use strict";
 
-const title = "AstroBin Export 1.2.2";
+const title = "AstroBin Export 1.2.3";
 const imageFilters = [["Light FITS e XISF", ".fit", ".fits", ".fts", ".xisf"]];
 const fields = {
    object: [["Observation:Object:Name"], ["OBJECT"]],
@@ -137,9 +137,9 @@ function sourceFileOf(view) {
    try {
       if (!view.hasProperty("XISF:ResourceURL")) return path;
       const url = textValue(view.propertyValue("XISF:ResourceURL"));
-      if (!/^file:\/\//i.test(url)) return path;
+      if (!url.toLowerCase().startsWith("file://")) return path;
       let local = decodeURIComponent(url.slice(7));
-      if (/^\/[a-z]:\//i.test(local)) local = local.slice(1);
+      if (local.startsWith("/") && /^[a-z]:$/i.test(local.slice(1, 3)) && local[3] === "/") local = local.slice(1);
       else if (!local.startsWith("/")) local = "//" + local;
       return File.exists(local) ? local : path;
    } catch (_) { return path; }

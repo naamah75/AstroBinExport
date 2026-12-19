@@ -14,7 +14,7 @@ Requires PixInsight 1.9.6 with the V8 JavaScript runtime. Tested on Windows; the
 3. Run Resources → Updates → Check for Updates, select AstroBin Export, and apply the update.
 4. Restart PixInsight, then open Script → Utilities → AstroBin Export.
 
-Version 1.2.2 is an unsigned release. PixInsight may ask you to confirm installation or execution under its unsigned repository and script settings.
+Version 1.2.3 is an unsigned release. PixInsight may ask you to confirm installation or execution under its unsigned repository and script settings.
 
 For manual installation, add the directory containing `AstroBinExport.js` through Script → Feature Scripts.
 
