@@ -2,14 +2,14 @@
 #feature-id Utilities > AstroBin Export
 #feature-icon AstroBinExport.svg
 #feature-info Esporta la scheda AstroBin, le acquisizioni CSV e i dati di ripresa e guida.
-#define VERSION "1.2.5"
+#define VERSION "1.3.0"
 #include <pjsr/StdButton.jsh>
 #include <pjsr/StdIcon.jsh>
 
 (function () {
 "use strict";
 
-const title = "AstroBin Export 1.2.5";
+const title = "AstroBin Export 1.3.0";
 const imageFilters = [["Light FITS e XISF", ".fit", ".fits", ".fts", ".xisf"]];
 const fields = {
    object: [["Observation:Object:Name"], ["OBJECT"]],
@@ -939,8 +939,11 @@ function makePost(image, stats, target, details, acquisition, asiair, sessions =
       asiair.guideExposures.map(value => value + " s").join(", ") + " (PHD2 logged)" : ""));
    if (equipment.length)
       sections.push("**Equipment and acquisition**\n\n" + equipment.join("\n"));
-   if (sessions.length)
+   if (sessions.length) {
       sections.push("**Acquisition sessions**\n\n" + sessions.map(sessionDescription).join("\n\n"));
+      if (sessions.some(session => session.weatherSource === "Open-Meteo" && session.weather.length))
+         sections.push("Weather estimates from [Open-Meteo](https://open-meteo.com/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).");
+   }
    if (!sessions.length && asiair && (asiair.valid || asiair.dropped || asiair.dithers)) {
       const guide = [];
       if (asiair.valid)
@@ -1495,6 +1498,81 @@ function meteoblueWeather(site, key, sessions, download = catalogGet) {
       (failures.length ? " | Dati non disponibili per " + [...new Set(failures)].join(", ") + ". Verifica chiave e abilitazione History API." : "") };
 }
 
+const openMeteoCache = new Map();
+function openMeteoWeather(site, sessions, download = catalogGet) {
+   const source = "Open-Meteo";
+   const rows = new Map();
+   const wanted = new Set(sessions.flatMap(session => [...session.hours]));
+   const days = [...new Set([...wanted].map(hour => Math.floor(hour / 86400000) * 86400000))].sort((a,b) => a-b);
+   if (!days.length) return { rows, source, status: "Open-Meteo: orari delle pose non disponibili." };
+   const ranges = [];
+   for (const day of days) {
+      const last = ranges[ranges.length - 1];
+      if (!last || day - last.end > 86400000 || day - last.start > 30 * 86400000)
+         ranges.push({ start: day, end: day });
+      else last.end = day;
+   }
+   const fields = [["temperature_2m", "temperature", "°C"], ["relative_humidity_2m", "humidity", "%"],
+      ["cloud_cover", "clouds", "%"], ["wind_speed_10m", "wind", "km/h"]];
+   let failures = 0;
+   for (const range of ranges) {
+      const cacheKey = [site.lat, site.lon, range.start, range.end].join(",");
+      try {
+         let response = openMeteoCache.get(cacheKey);
+         if (!response) {
+            const params = { latitude: site.lat, longitude: site.lon,
+               start_date: new Date(range.start).toISOString().slice(0,10), end_date: new Date(range.end).toISOString().slice(0,10),
+               hourly: fields.map(field => field[0]).join(","), timezone: "GMT", temperature_unit: "celsius", wind_speed_unit: "kmh" };
+            const url = "https://archive-api.open-meteo.com/v1/archive?" + Object.entries(params).map(([k,v]) => k + "=" + encodeURIComponent(v)).join("&");
+            response = JSON.parse(download(url));
+         }
+         if (!response.hourly || !response.hourly_units || !Array.isArray(response.hourly.time) || response.utc_offset_seconds !== 0 ||
+             fields.some(([key,,unit]) => response.hourly_units[key] !== unit || !Array.isArray(response.hourly[key]) ||
+                response.hourly[key].length !== response.hourly.time.length)) throw new Error("Risposta Open-Meteo incompatibile.");
+         openMeteoCache.set(cacheKey, response);
+         for (let i=0; i<response.hourly.time.length; ++i) {
+            const timestamp = textValue(response.hourly.time[i]);
+            const hour = Date.parse(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(timestamp) ? timestamp + ":00Z" :
+               /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(timestamp) ? timestamp + "Z" : timestamp);
+            if (!Number.isFinite(hour) || !wanted.has(hour)) continue;
+            const row = {};
+            for (const [key, field] of fields) {
+               const value = measuredNumber(response.hourly[key][i]);
+               if (value === null || field === "temperature" && (value < -100 || value > 65) ||
+                   (field === "clouds" || field === "humidity") && (value < 0 || value > 100) || field === "wind" && value < 0) continue;
+               row[field] = value;
+            }
+            if (Object.keys(row).length) rows.set(hour,row);
+         }
+      } catch (_) { ++failures; }
+   }
+   return { rows, source, status: "Open-Meteo: " + rows.size + " di " + wanted.size + " ore abbinate" +
+      (failures ? " | Alcuni intervalli storici non sono disponibili." : "") };
+}
+
+const weatherProviders = [
+   ["open-meteo", "Open-Meteo (senza chiave)"],
+   ["meteoblue", "meteoblue History API"],
+   ["csv", "CSV meteoblue history+"],
+   ["none", "Nessun meteo"]
+];
+
+function normalizedWeatherProvider(value) {
+   return weatherProviders.some(entry => entry[0] === value) ? value : "open-meteo";
+}
+
+function weatherProviderCombo(parent, value) {
+   const combo = new ComboBox(parent);
+   for (const [,label] of weatherProviders) combo.addItem(label);
+   combo.currentItem = weatherProviders.findIndex(entry => entry[0] === normalizedWeatherProvider(value));
+   combo.toolTip = "Open-Meteo è gratuito per uso non commerciale e non richiede una chiave. I dati storici sono stime dei modelli.";
+   return combo;
+}
+
+function selectedWeatherProvider(combo) {
+   return weatherProviders[combo.currentItem][0];
+}
+
 function sessionDate(time, offset, fallback) {
    if (!Number.isFinite(time)) return validDate(fallback);
    const d = new Date(time);
@@ -1665,7 +1743,9 @@ function prepareReport(view, options) {
 
 function buildReport(view, options) {
    const { image, masters, inputs, name, asiair, acquisition } = prepareReport(view, options);
-   let weather = loadWeather(options.weatherFile);
+   const provider = options.weatherProvider ? normalizedWeatherProvider(options.weatherProvider) :
+      line(options.weatherFile) ? "csv" : line(options.weatherKey) ? "meteoblue" : "none";
+   let weather = provider === "csv" ? loadWeather(options.weatherFile) : { rows: new Map(), status: "Meteo disattivato.", source: "" };
    const { sessions, dates } = buildSessions(inputs.frames, options.filterIds,
       asioffset(options.sessionOffset), asiair, name, weather.rows);
    let site = null, siteStatus = "";
@@ -1679,9 +1759,12 @@ function buildReport(view, options) {
       }
       if (site) siteStatus = "Coordinate GPS rilevate · " + formatSite(site);
    } catch (error) { siteStatus = String(error); }
-   if (!line(options.weatherFile)) {
+   if (provider === "open-meteo") {
+      if (site) weather = openMeteoWeather(site, sessions);
+      else weather.status = "Open-Meteo: coordinate del luogo di ripresa mancanti o discordanti.";
+   } else if (provider === "meteoblue") {
       if (line(options.weatherKey) && site) weather = meteoblueWeather(site, line(options.weatherKey), sessions);
-      else if (!line(options.weatherKey)) weather.status = "Meteo: chiave meteoblue History API necessaria oppure importa un CSV.";
+      else if (!line(options.weatherKey)) weather.status = "Meteo: chiave meteoblue History API necessaria.";
       else weather.status = "Meteo: coordinate del luogo di ripresa mancanti o discordanti.";
    }
    if (siteStatus) weather.status += " | " + siteStatus;
@@ -1710,8 +1793,8 @@ function buildReport(view, options) {
    return { reports, image, stats, catalogStatus: catalog.status, asiair, sessions, weatherStatus: weather.status };
 }
 
-function exportReport(view, options, output) {
-   const result = buildReport(view, options);
+function exportReport(view, options, output, prepared = null) {
+   const result = prepared || buildReport(view, options);
    const { reports, image } = result;
    const stem = image.id.slice(0, 72) + "-AstroBin-" + new Date().toISOString().replace(/[:.]/g, "-");
    let folder = output.replace(/\/$/, "") + "/" + stem;
@@ -2159,7 +2242,7 @@ class PostFieldsDialog extends Dialog {
 }
 
 const preferencesKey = "AstroBinExport/preferences-v1";
-const reusablePreferenceFields = ["filterIds", "asiairOffset", "sessionOffset"];
+const reusablePreferenceFields = ["filterIds", "asiairOffset", "sessionOffset", "weatherProvider"];
 
 function protectWeatherKey(value, encrypt) {
    if (CoreApplication.platform !== "Windows") throw new Error("Il salvataggio protetto della chiave è disponibile su Windows.");
@@ -2188,13 +2271,14 @@ function protectWeatherKey(value, encrypt) {
 }
 
 function loadPreferences(key = preferencesKey) {
-   const result = { filterIds: "", asiairOffset: "", sessionOffset: "",
+   const result = { filterIds: "", asiairOffset: "", sessionOffset: "", weatherProvider: "open-meteo",
       weatherKey: textValue(System.getEnvironmentVariable("METEOBLUE_API_KEY")) };
    try {
       const raw = Settings.read(key, DataType.String);
       if (!raw) return result;
       const saved = JSON.parse(raw);
       for (const field of reusablePreferenceFields) result[field] = line(saved[field]);
+      result.weatherProvider = normalizedWeatherProvider(result.weatherProvider);
       if (saved.protectedWeatherKey && CoreApplication.platform === "Windows")
          result.weatherKey = protectWeatherKey(saved.protectedWeatherKey, false);
    } catch (_) {
@@ -2209,6 +2293,7 @@ function savePreferences(values, key = preferencesKey) {
    asioffset(values.asiairOffset);
    asioffset(values.sessionOffset);
    for (const field of reusablePreferenceFields) saved[field] = line(values[field]);
+   saved.weatherProvider = normalizedWeatherProvider(saved.weatherProvider);
    const weatherKey = line(values.weatherKey);
    if (weatherKey && CoreApplication.platform === "Windows")
       saved.protectedWeatherKey = protectWeatherKey(weatherKey, true);
@@ -2220,6 +2305,7 @@ function instancePreferences(defaults) {
    const values = { ...defaults };
    for (const field of reusablePreferenceFields)
       if (Parameters.has(field)) values[field] = textValue(Parameters.getString(field));
+   values.weatherProvider = normalizedWeatherProvider(values.weatherProvider);
    return values;
 }
 
@@ -2236,6 +2322,7 @@ class PreferencesDialog extends Dialog {
       const key = new Edit(this);
       key.passwordMode = true;
       key.text = values.weatherKey;
+      const provider = weatherProviderCombo(this, values.weatherProvider);
       const filters = new Edit(this);
       filters.text = values.filterIds;
       filters.toolTip = "Nome=ID AstroBin; separa i filtri con virgole.";
@@ -2255,7 +2342,7 @@ class PreferencesDialog extends Dialog {
       save.defaultButton = true;
       save.onClick = () => {
          try {
-            this.saved = savePreferences({ weatherKey: key.text, filterIds: filters.text,
+            this.saved = savePreferences({ weatherKey: key.text, weatherProvider: selectedWeatherProvider(provider), filterIds: filters.text,
                asiairOffset: asiair.text, sessionOffset: session.text });
             this.ok();
          } catch (error) { status.text = String(error); }
@@ -2271,6 +2358,7 @@ class PreferencesDialog extends Dialog {
       this.sizer = new VerticalSizer;
       this.sizer.margin = 12;
       this.sizer.spacing = 8;
+      this.sizer.add(formRow(this, "Sorgente meteo", provider));
       this.sizer.add(formRow(this, "Chiave meteoblue API", key));
       this.sizer.add(formRow(this, "ID filtri AstroBin", filters));
       this.sizer.add(formRow(this, "Fuso dei log ASIAIR", asiair));
@@ -2326,7 +2414,7 @@ class ExportDialog extends Dialog {
          masters: this.masters, openRecords: this.openRecords, manual: this.manual, logs: this.logs, subject: subject.text,
          details: draft.details, acquisition: draft.acquisition, asiairFolder: this.asiairFolder,
          asiairOffset: asiairOffset.text, workingFolder: this.folder || this.autoFolder,
-         sessionOffset: sessionOffset.text, weatherFile: weatherFile.text,
+         sessionOffset: sessionOffset.text, weatherFile: weatherFile.text, weatherProvider: selectedWeatherProvider(weatherProvider),
          weatherKey: weatherKey.text, weatherSite: line(weatherSite.text) !== this.autoWeatherText ? weatherSite.text : "",
          weatherSiteFallback: this.autoWeatherSite
       });
@@ -2353,7 +2441,7 @@ class ExportDialog extends Dialog {
          if (name)
             catalogTimer.start();
       };
-      subject.onEditCompleted = () => scheduleCatalog();
+      subject.onEditCompleted = () => { invalidatePreview(); scheduleCatalog(); };
 
       const objectButton = new PushButton(this);
       objectButton.text = "Dettagli dell’oggetto…";
@@ -2377,6 +2465,7 @@ class ExportDialog extends Dialog {
             const values = dialog.values();
             draft.details = Object.fromEntries(Object.entries(values).filter(([key, value]) =>
                value && (draft.details[key] || value !== automatic.details[key])));
+            invalidatePreview();
          }
       };
 
@@ -2392,9 +2481,11 @@ class ExportDialog extends Dialog {
          const dialog = new PostFieldsDialog("Ripresa e guida", { ...automatic, ...draft.acquisition }, acquisitionFields,
             [["captureNotes", "Note sulla sessione in inglese"],
              ["guidingNotes", "Note sulla guida in inglese"]]);
-         if (dialog.execute())
+         if (dialog.execute()) {
             draft.acquisition = Object.fromEntries(Object.entries(dialog.values()).filter(([key, value]) =>
                value && (draft.acquisition[key] || value !== automatic[key])));
+            invalidatePreview();
+         }
       };
       const postButtons = new HorizontalSizer;
       postButtons.spacing = 8;
@@ -2415,11 +2506,13 @@ class ExportDialog extends Dialog {
             this.asiairFolder = directory.directoryPath;
             asiairButton.text = "Log ASIAIR · " + basename(this.asiairFolder);
             asiairButton.toolTip = this.asiairFolder;
+            invalidatePreview();
          }
       };
       const sessionOffset = new Edit(this);
       sessionOffset.text = initialPreferences.sessionOffset;
       sessionOffset.toolTip = "Fuso del luogo di ripresa. Vuoto usa il fuso locale del PC; per altri luoghi indica +01:00, +02:00 o Z. La notte va da mezzogiorno a mezzogiorno.";
+      const weatherProvider = weatherProviderCombo(this, initialPreferences.weatherProvider);
       const weatherKey = new Edit(this);
       weatherKey.passwordMode = true;
       weatherKey.text = initialPreferences.weatherKey;
@@ -2432,13 +2525,24 @@ class ExportDialog extends Dialog {
       weatherButton.text = "CSV meteoblue…";
       weatherButton.onClick = () => {
          const files = selectFiles("Scegli il CSV orario meteoblue (UTC)", [["CSV", ".csv"]]);
-         if (files && files.length)
+         if (files && files.length) {
             weatherFile.text = files[0];
+            weatherProvider.currentItem = weatherProviders.findIndex(entry => entry[0] === "csv");
+            updateWeatherControls();
+            invalidatePreview();
+         }
       };
       const weatherRow = new HorizontalSizer;
       weatherRow.spacing = 6;
       weatherRow.add(weatherFile, 1);
       weatherRow.add(weatherButton);
+      const updateWeatherControls = () => {
+         const provider = selectedWeatherProvider(weatherProvider);
+         weatherKey.enabled = provider === "meteoblue";
+         weatherFile.enabled = provider === "csv";
+         weatherButton.enabled = provider === "csv";
+         weatherSite.enabled = provider !== "none" && provider !== "csv";
+      };
       const status = new Label(this);
       status.wordWrapping = true;
       const folderButton = new PushButton(this);
@@ -2486,6 +2590,7 @@ class ExportDialog extends Dialog {
             this[prop] = paths;
             this.manualFields.add(prop);
             selectors[prop](paths);
+            invalidatePreview();
             if (prop === "masters" || prop === "manual")
                refresh();
          };
@@ -2508,6 +2613,7 @@ class ExportDialog extends Dialog {
       };
 
       const refresh = () => {
+         invalidatePreview();
          const view = views.currentView;
          let detected = { masters: [], logs: [], lights: [], objectName: "", openRecords: [] };
          try {
@@ -2597,6 +2703,54 @@ class ExportDialog extends Dialog {
          refresh();
       };
 
+      const preview = new TextBox(this);
+      preview.readOnly = true;
+      preview.setMinWidth(this.logicalPixelsToPhysical(360));
+      preview.setMinHeight(this.logicalPixelsToPhysical(320));
+      const previewStatus = new Label(this);
+      previewStatus.wordWrapping = true;
+      previewStatus.text = "Genera l’anteprima del post, poi copialo negli appunti.";
+      let cachedPreview = null;
+      const invalidatePreview = () => {
+         cachedPreview = null;
+         preview.text = "";
+         previewStatus.text = "Anteprima da aggiornare.";
+      };
+      const getPreview = (force = false) => {
+         const view = views.currentView;
+         if (view.isNull) throw new Error("Seleziona l’immagine finale.");
+         const options = { ...currentOptions(), filterIds: readFilterIds(filterIds.text) };
+         // The cache belongs to this modal dialog and is refreshed whenever an input changes.
+         const signature = JSON.stringify([view.id, options.subject, options.masters, options.manual, options.logs,
+            options.openRecords.map(record => [record.id, record.sourceFile]), options.details, options.acquisition,
+            options.asiairFolder, options.asiairOffset, options.workingFolder, options.sessionOffset, filterIds.text,
+            options.weatherFile, options.weatherProvider, options.weatherKey, options.weatherSite, options.weatherSiteFallback]);
+         if (!cachedPreview || cachedPreview.signature !== signature || force) {
+            const result = buildReport(view, options);
+            cachedPreview = { signature, result };
+            preview.text = result.reports.post;
+            previewStatus.text = result.stats.count + " light · " + result.sessions.length + " sessioni · " + result.weatherStatus;
+         }
+         return cachedPreview.result;
+      };
+      const previewButton = new PushButton(this);
+      previewButton.text = "Aggiorna anteprima";
+      previewButton.onClick = () => {
+         try {
+            previewButton.enabled = false;
+            catalogTimer.stop();
+            getPreview(true);
+         } catch (error) { invalidatePreview(); previewStatus.text = String(error); }
+         finally { previewButton.enabled = true; }
+      };
+      const previewTitle = new Label(this);
+      previewTitle.text = "Anteprima post AstroBin";
+      const previewPanel = new VerticalSizer;
+      previewPanel.spacing = 8;
+      previewPanel.add(previewTitle);
+      previewPanel.add(preview, 100);
+      previewPanel.add(previewStatus);
+      previewPanel.add(previewButton);
       const copyButton = new PushButton(this);
       copyButton.text = "Copia post AstroBin";
       copyButton.onClick = () => {
@@ -2605,8 +2759,8 @@ class ExportDialog extends Dialog {
          try {
             copyButton.enabled = false;
             catalogTimer.stop();
-            const result = buildReport(view, { ...currentOptions(), filterIds: readFilterIds(filterIds.text) });
-            copyPostDescription("", result.reports.post);
+            const result = getPreview();
+            copyPostDescription("", preview.text);
             status.text = "Post copiato negli appunti. " + result.weatherStatus;
          } catch (error) { showMessage(String(error), StdIcon_Error); }
          finally { copyButton.enabled = true; }
@@ -2639,7 +2793,7 @@ class ExportDialog extends Dialog {
                return;
             exportButton.enabled = false;
             catalogTimer.stop();
-            const result = exportReport(view, { ...currentOptions(), filterIds: ids }, directory.directoryPath);
+            const result = exportReport(view, { ...currentOptions(), filterIds: ids }, directory.directoryPath, getPreview());
             const summary = ["Report salvato in", result.folder, "",
                "Light esportati nel CSV: " + result.stats.count,
                "Light esclusi: " + result.stats.failures.length,
@@ -2665,10 +2819,13 @@ class ExportDialog extends Dialog {
          catalogTimer.stop();
          this.cancel();
       };
-      const preferenceValues = () => ({ weatherKey: weatherKey.text, filterIds: filterIds.text,
+      const preferenceValues = () => ({ weatherKey: weatherKey.text, weatherProvider: selectedWeatherProvider(weatherProvider), filterIds: filterIds.text,
          asiairOffset: asiairOffset.text, sessionOffset: sessionOffset.text });
       const usePreferences = values => {
          weatherKey.text = values.weatherKey;
+         weatherProvider.currentItem = weatherProviders.findIndex(entry => entry[0] === normalizedWeatherProvider(values.weatherProvider));
+         updateWeatherControls();
+         invalidatePreview();
          filterIds.text = values.filterIds;
          asiairOffset.text = values.asiairOffset;
          sessionOffset.text = values.sessionOffset;
@@ -2732,31 +2889,46 @@ class ExportDialog extends Dialog {
       actions.add(preferences);
       actions.add(reset);
 
+      const form = new VerticalSizer;
+      form.spacing = 8;
+      form.add(formRow(this, "Immagine finale", views));
+      form.add(formRow(this, "Oggetto (facoltativo)", subject));
+      form.add(objectStatus);
+      form.add(postButtons);
+      form.add(webActions);
+      form.add(discoveryRow);
+      form.add(status);
+      form.add(picker("Scegli master XISF…", "masters", "Master light usati nell'elaborazione",
+                            [["Master XISF", ".xisf"]]));
+      form.add(picker("Scegli light usati…", "manual", "Solo i light effettivamente usati", imageFilters));
+      form.add(picker("Allega log WBPP…", "logs", "Log o ProcessContainer WBPP da includere nel dettaglio locale",
+                            [["Log e ProcessContainer", ".log", ".txt", ".xpsm"]]));
+      form.add(formRow(this, "", asiairButton));
+      form.add(formRow(this, "Fuso dei log ASIAIR", asiairOffset));
+      form.add(formRow(this, "Fuso delle sessioni", sessionOffset));
+      form.add(formRow(this, "Sorgente meteo", weatherProvider));
+      form.add(formRow(this, "Chiave meteoblue API", weatherKey));
+      form.add(formRow(this, "Luogo meteo (lat, lon)", weatherSite));
+      form.add(formRow(this, "Meteo CSV (facoltativo)", weatherRow));
+      form.add(formRow(this, "ID filtri AstroBin", filterIds));
+      const content = new HorizontalSizer;
+      content.spacing = 12;
+      content.add(form);
+      content.add(previewPanel, 100);
       this.sizer = new VerticalSizer;
       this.sizer.margin = 12;
       this.sizer.spacing = 8;
-      this.sizer.add(formRow(this, "Immagine finale", views));
-      this.sizer.add(formRow(this, "Oggetto (facoltativo)", subject));
-      this.sizer.add(objectStatus);
-      this.sizer.add(postButtons);
-      this.sizer.add(webActions);
-      this.sizer.add(discoveryRow);
-      this.sizer.add(status);
-      this.sizer.add(picker("Scegli master XISF…", "masters", "Master light usati nell'elaborazione",
-                            [["Master XISF", ".xisf"]]));
-      this.sizer.add(picker("Scegli light usati…", "manual", "Solo i light effettivamente usati", imageFilters));
-      this.sizer.add(picker("Allega log WBPP…", "logs", "Log o ProcessContainer WBPP da includere nel dettaglio locale",
-                            [["Log e ProcessContainer", ".log", ".txt", ".xpsm"]]));
-      this.sizer.add(formRow(this, "", asiairButton));
-      this.sizer.add(formRow(this, "Fuso dei log ASIAIR", asiairOffset));
-      this.sizer.add(formRow(this, "Fuso delle sessioni", sessionOffset));
-      this.sizer.add(formRow(this, "Chiave meteoblue API", weatherKey));
-      this.sizer.add(formRow(this, "Luogo meteo (lat, lon)", weatherSite));
-      this.sizer.add(formRow(this, "Meteo CSV (facoltativo)", weatherRow));
-      this.sizer.add(formRow(this, "ID filtri AstroBin", filterIds));
+      this.sizer.add(content, 100);
       this.sizer.add(actions);
+      this.preview = preview;
+      this.previewButton = previewButton;
+      this.weatherProviderControl = weatherProvider;
       this.adjustToContents();
-      this.setMinWidth(this.logicalPixelsToPhysical(630));
+      this.setMinWidth(this.logicalPixelsToPhysical(940));
+      for (const edit of [subject, filterIds, asiairOffset, sessionOffset, weatherKey, weatherSite, weatherFile])
+         edit.onTextUpdated = () => invalidatePreview();
+      weatherProvider.onItemSelected = () => { updateWeatherControls(); invalidatePreview(); };
+      updateWeatherControls();
       views.onViewSelected = viewSelected;
       viewSelected(views.currentView);
    }
