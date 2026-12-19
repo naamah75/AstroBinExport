@@ -16,6 +16,7 @@ UPDATES = ROOT / "updates"
 def main() -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--date", default=datetime.now(timezone.utc).strftime("%Y%m%d"))
+    parser.add_argument("--signed", action="store_true", help="Include the .xsgn created by PixInsight CodeSign; sign the XRI after building.")
     args = parser.parse_args()
     release_date = datetime.strptime(args.date, "%Y%m%d")
     if release_date.strftime("%Y%m%d") != args.date:
@@ -27,17 +28,21 @@ def main() -> None:
         raise ValueError("Script version is missing.")
     version = version.group(1).decode("ascii")
 
+    members = [SCRIPT, ICON]
+    if args.signed:
+        signature = SCRIPT.with_suffix(".xsgn")
+        if not (ROOT / signature).is_file():
+            parser.error("Sign the script with PixInsight CodeSign before using --signed.")
+        members.append(signature)
+
     UPDATES.mkdir(exist_ok=True)
     package = UPDATES / f"AstroBinExport-{version}.zip"
-    member = ZipInfo(SCRIPT.as_posix(), date_time=(2020, 1, 1, 0, 0, 0))
-    member.compress_type = ZIP_DEFLATED
-    member.external_attr = 0o644 << 16
     with ZipFile(package, "w") as archive:
-        archive.writestr(member, source, compress_type=ZIP_DEFLATED, compresslevel=9)
-        icon = ZipInfo(ICON.as_posix(), date_time=(2020, 1, 1, 0, 0, 0))
-        icon.compress_type = ZIP_DEFLATED
-        icon.external_attr = 0o644 << 16
-        archive.writestr(icon, (ROOT / ICON).read_bytes(), compress_type=ZIP_DEFLATED, compresslevel=9)
+        for path in members:
+            member = ZipInfo(path.as_posix(), date_time=(2020, 1, 1, 0, 0, 0))
+            member.compress_type = ZIP_DEFLATED
+            member.external_attr = 0o644 << 16
+            archive.writestr(member, (ROOT / path).read_bytes(), compress_type=ZIP_DEFLATED, compresslevel=9)
 
     xri = ET.Element("xri", {"version": "1.0"})
     platform = ET.SubElement(xri, "platform", {"os": "all", "arch": "noarch", "version": "1.9.6:1.9.6"})
