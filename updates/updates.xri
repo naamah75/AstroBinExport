@@ -1,0 +1,9 @@
+<?xml version='1.0' encoding='utf-8'?>
+<xri version="1.0">
+  <platform os="all" arch="noarch" version="1.9.6:1.9.6">
+    <package fileName="AstroBinExport-1.0.0.zip" sha1="1e088073eb6ed59db311e8b1cf7aae3b28095b76" type="script" releaseDate="20261219">
+      <title>AstroBin Export 1.0.0</title>
+      <description>Astronomical object, acquisition and guiding reports for AstroBin.</description>
+    </package>
+  </platform>
+</xri>

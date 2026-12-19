@@ -1,0 +1,1951 @@
+#engine v8
+#feature-id Utilities > AstroBin Export
+#feature-info Esporta la scheda AstroBin, le acquisizioni CSV e i dati di ripresa e guida.
+#define VERSION "1.0.0"
+#include <pjsr/StdButton.jsh>
+#include <pjsr/StdIcon.jsh>
+
+(function () {
+"use strict";
+
+const title = "AstroBin Export 1.0.0";
+const imageFilters = [["Light FITS e XISF", ".fit", ".fits", ".fts", ".xisf"]];
+const fields = {
+   object: [["Observation:Object:Name"], ["OBJECT"]],
+   camera: [["Instrument:Camera:Name"], ["INSTRUME", "CAMERA"]],
+   telescope: [["Instrument:Telescope:Name"], ["TELESCOP"]],
+   mount: [[], ["MOUNT", "MOUNTMOD", "MOUNTNAM"]],
+   control: [[], ["SWCREATE", "CREATOR"]],
+   guideCamera: [[], ["GUIDECAM", "GUIDECCD", "GUIDECM"]],
+   guideScope: [[], ["GUIDESCO", "GUIDETEL"]],
+   guideExposure: [[], ["GUIDEEXP", "GDEXPTIM"]],
+   guideGain: [[], ["GUIDEGAIN", "GDGAIN"]],
+   filter: [["Instrument:Filter:Name"], ["FILTER"]],
+   date: [["Observation:Time:Start"], ["DATE-OBS"]],
+   exposure: [["Instrument:ExposureTime"], ["EXPTIME", "EXPOSURE"]],
+   gain: [[], ["GAIN"]],
+   conversionGain: [["Instrument:Camera:Gain"], ["EGAIN"]],
+   iso: [["Instrument:Camera:ISOSpeed"], ["ISOSPEED", "ISO"]],
+   offset: [[], ["OFFSET"]],
+   binX: [["Instrument:Camera:XBinning"], ["XBINNING", "BINNING"]],
+   binY: [["Instrument:Camera:YBinning"], ["YBINNING"]],
+   cooling: [[], ["SET-TEMP", "CCD-TEMP", "SENSORT"]],
+   focal: [["Instrument:Telescope:FocalLength"], ["FOCALLEN"]],
+   type: [[], ["IMAGETYP", "FRAMETYP"]],
+   weight: [[], ["SSWEIGHT", "PSFWEIGHT"]],
+   fwhm: [[], ["FWHM"]],
+   eccentricity: [[], ["ECCENTR", "ECC"]],
+   ra: [["Observation:Center:RA"], ["OBJCTRA", "RA"]],
+   dec: [["Observation:Center:Dec"], ["OBJCTDEC", "DEC"]]
+};
+
+const objectFields = [
+   ["type", "Tipo di oggetto", "Per esempio nebulosa a emissione, galassia a spirale o ammasso aperto."],
+   ["constellation", "Costellazione", "Costellazione in cui compare l’oggetto."],
+   ["distance", "Distanza dalla Terra", "Indica l’unità, per esempio anni luce o parsec. Puoi riportare un intervallo."],
+   ["angularSize", "Dimensione apparente", "Indica l’estensione angolare dell’oggetto, in gradi, primi o secondi d’arco."],
+   ["physicalSize", "Dimensione reale", "Indica l’estensione fisica, per esempio in anni luce."],
+   ["composition", "Composizione o emissioni", "Descrivi i componenti o le righe di emissione osservate, secondo la fonte."],
+   ["sources", "Fonti", "Inserisci i riferimenti o gli URL che documentano i dati."]
+];
+
+const acquisitionFields = [
+   ["telescope", "Telescopio", "Se vuoto viene usato il telescopio letto dai metadati."],
+   ["camera", "Camera di ripresa", "Se vuoto viene usata la camera letta dai metadati."],
+   ["filter", "Filtro di ripresa", "Sovrascrive il nome pubblico del filtro. Lascia vuoto per mantenere i filtri di più bande."],
+   ["mount", "Montatura", "Modello della montatura."],
+   ["guideScope", "Telescopio guida", "Modello e, se nota, lunghezza focale."],
+   ["guideCamera", "Camera guida", "Modello della camera di guida."],
+   ["control", "Controllo ripresa e guida", "Per esempio ASIAIR."],
+   ["dithering", "Dithering", "Indica la frequenza e gli assi, se noti."],
+   ["guideExposures", "Pose di guida", "Indica durata e gain, se noti."]
+];
+
+function textValue(value) {
+   return value == null ? "" : String(value).trim();
+}
+
+function line(value) {
+   return textValue(value).replace(/[\r\n\t]+/g, " ");
+}
+
+function basename(path) {
+   return path.replace(/\\/g, "/").split("/").pop();
+}
+
+function pathKey(path) {
+   const normalized = File.fullPath(path).replace(/\\/g, "/");
+   return CoreApplication.platform === "Windows" ? normalized.toLowerCase() : normalized;
+}
+
+function readMetadata(keywords, property) {
+   const header = Object.create(null);
+   for (const k of keywords)
+      if (header[k.name.toUpperCase()] === undefined)
+         header[k.name.toUpperCase()] = textValue(k.strippedValue);
+
+   const result = {};
+   for (const key of Object.keys(fields)) {
+      let value = "";
+      for (const id of fields[key][0]) {
+         const raw = property(id);
+         value = raw instanceof Date ? raw.toISOString() : textValue(raw);
+         if (value) {
+            if (key === "focal" && Number.isFinite(Number(value)))
+               value = String(Number(value) * 1000);
+            break;
+         }
+      }
+      result[key] = value || fields[key][1].map(id => header[id]).find(Boolean) || "";
+   }
+   return result;
+}
+
+function readFrame(path, firstImage = false) {
+   const ext = path.slice(path.lastIndexOf(".")).toLowerCase();
+   if (!/^\.(?:fit|fits|fts|xisf)$/.test(ext))
+      throw new Error("Formato light non supportato");
+   const file = new FileFormatInstance(new FileFormat(ext, true, false));
+   try {
+      const images = file.open(path, "non-interactive");
+      if (!images || images.length === 0)
+         throw new Error("Nessuna immagine nel file");
+      if (!firstImage && images.length !== 1)
+         throw new Error("File con più immagini: selezionare un light per file");
+      const ids = new Set(file.format.canStoreImageProperties ? file.imageProperties.map(item => item[0]) : []);
+      return readMetadata(file.keywords, id => ids.has(id) ? file.readImageProperty(id) : null);
+   } finally {
+      if (file.isOpen)
+         file.close();
+   }
+}
+
+function viewMetadata(view) {
+   return readMetadata(view.window.keywords || [], id => view.hasProperty(id) ? view.propertyValue(id) : null);
+}
+
+function inspectView(view, detailed = true) {
+   const window = view.window;
+   const tables = [];
+   for (const container of [view.initialProcessing, view.processing]) {
+      for (let i = 0; container && i < container.length; ++i) {
+         const step = container[i];
+         const id = step.processId();
+         if (id === "ImageIntegration" || id === "FastIntegration" || id === "DrizzleIntegration") {
+            try {
+               const rows = id === "ImageIntegration" ? step.images :
+                  id === "FastIntegration" ? step.targets : step.inputData;
+               tables.push({ id, paths: Array.from(rows || [])
+                  .filter(row => row[0] === true && typeof row[1] === "string" && row[1].trim())
+                  .map(row => row[1]) });
+            } catch (_) {
+               tables.push({ id, paths: [] });
+            }
+         }
+      }
+   }
+   const keywords = window.keywords || [];
+   const m = readMetadata(keywords, id => view.hasProperty(id) ? view.propertyValue(id) : null);
+   const img = view.image;
+   return {
+      id: view.id,
+      file: window.filePath,
+      dimensions: img.width + " × " + img.height + " px · " + img.numberOfChannels + " canali",
+      astrometry: detailed ? window.astrometricSolutionSummary() : "",
+      keywords, m, integration: tables.pop()
+   };
+}
+
+function inspectMaster(path, detailed = true) {
+   const existing = ImageWindow.windowByFilePath(path);
+   if (existing && !existing.isNull)
+      return inspectView(existing.mainView, detailed);
+   const opened = ImageWindow.open(path, "", "non-interactive single-image", true);
+   try {
+      if (!opened.length)
+         throw new Error("Master non leggibile: " + basename(path));
+      return inspectView(opened[0].mainView, detailed);
+   } finally {
+      for (const window of opened)
+         window.forceClose();
+   }
+}
+
+function numeric(value) {
+   const s = textValue(value);
+   if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?$/.test(s))
+      return null;
+   const n = Number(s.replace(/[dD]/, "e"));
+   return Number.isFinite(n) ? n : null;
+}
+
+function unitValue(value, min, max, digits) {
+   const n = numeric(value);
+   return n === null || n < min || n > max ? "" : String(Number(n.toFixed(digits)));
+}
+
+function validDate(value) {
+   const date = /^\d{4}-\d{2}-\d{2}/.exec(value);
+   if (!date)
+      return "";
+   const d = new Date(date[0] + "T00:00:00Z");
+   return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === date[0] ? date[0] : "";
+}
+
+function readFilterIds(value) {
+   const ids = new Map();
+   for (const pair of value.split(",").map(item => item.trim()).filter(Boolean)) {
+      const match = /^([^=,]+)=\s*([1-9]\d*)$/.exec(pair);
+      if (!match)
+         throw new Error("Associa i filtri con nome=ID, per esempio Ha=123, OIII=456.");
+      const key = match[1].trim().toLowerCase();
+      if (!key || ids.has(key))
+         throw new Error("Nome filtro vuoto o ripetuto nella mappatura AstroBin.");
+      ids.set(key, match[2]);
+   }
+   return ids;
+}
+
+function summarize(frames, filterIds) {
+   const groups = new Map();
+   const failures = [];
+   const stats = { duration: 0, count: 0, missingDates: 0, groups: [], failures };
+   for (const frame of frames.values()) {
+      if (!frame.m) {
+         failures.push(frame);
+         continue;
+      }
+      const m = frame.m;
+      const duration = unitValue(m.exposure, 0.0001, 999999.9999, 4);
+      if (!duration) {
+         frame.error = "Durata EXPTIME assente o fuori dai limiti CSV";
+         failures.push(frame);
+         continue;
+      }
+      const date = validDate(m.date);
+      const filterName = line(m.filter);
+      const filter = filterIds.get(filterName.toLowerCase()) || "";
+      const iso = numeric(m.iso);
+      const binX = numeric(m.binX);
+      const binY = numeric(m.binY);
+      const binning = [1, 2, 3, 4].includes(binX) && (binY === null || binX === binY) ? binX : "";
+      const gain = unitValue(m.gain, -999999, 999999, 2);
+      const cooling = unitValue(m.cooling, -274, 100, 0);
+      const row = [date, filter, duration, Number.isInteger(iso) && iso > 0 ? iso : "",
+                   binning, gain, cooling];
+      const key = JSON.stringify([row, filterName.toLowerCase(), m.camera, m.telescope, m.offset,
+                                  m.focal, m.binX, m.binY]);
+      if (!groups.has(key))
+         groups.set(key, { row, filterName, m, count: 0 });
+      ++groups.get(key).count;
+      ++stats.count;
+      if (!date)
+         ++stats.missingDates;
+      stats.duration += Number(duration);
+   }
+   stats.groups = Array.from(groups.values()).sort((a, b) =>
+      a.row[0].localeCompare(b.row[0]) || a.filterName.localeCompare(b.filterName) ||
+      Number(a.row[2]) - Number(b.row[2]));
+   return stats;
+}
+
+function formatTime(seconds) {
+   const hours = Math.floor(seconds / 3600);
+   const minutes = Math.floor(seconds % 3600 / 60);
+   const remainder = Number((seconds % 60).toFixed(4));
+   return (hours ? hours + " h " : "") + (hours || minutes ? minutes + " min " : "") + remainder + " s";
+}
+
+function collectIntegrationInputs(image, masters) {
+   const paths = [];
+   const notes = [];
+   const origins = masters.length ? masters : [image];
+   for (const origin of origins) {
+      const integration = origin.integration;
+      if (!integration || !integration.paths.length || integration.id === "DrizzleIntegration") {
+         notes.push("Lista light non disponibile per " + origin.id +
+            ". Per un master drizzle o senza cronologia seleziona i light usati.");
+         continue;
+      }
+      for (const path of integration.paths)
+         paths.push(path);
+      if (integration.id === "FastIntegration")
+         notes.push("FastIntegration registra gli input abilitati. Controlla eventuali scarti nel log WBPP.");
+   }
+   return { paths, notes };
+}
+
+function readInputs(image, masters, manual) {
+   const source = manual.length ? "Light selezionati a mano" :
+      "Input abilitati riportati nella cronologia di integrazione";
+   const { paths, notes } = manual.length ? { paths: manual, notes: [] } :
+      collectIntegrationInputs(image, masters);
+   const frames = new Map();
+   for (const path of paths) {
+      const key = pathKey(path);
+      if (frames.has(key))
+         continue;
+      const frame = { path };
+      frames.set(key, frame);
+      try {
+         if (!File.exists(path))
+            throw new Error("File non più disponibile");
+         frame.m = readFrame(path);
+         const type = frame.m.type.toLowerCase();
+         if (/bias|offset|flat|dark|master/.test(type)) {
+            frame.m = null;
+            throw new Error("Frame di calibrazione o master escluso");
+         }
+      } catch (error) {
+         frame.error = String(error);
+      }
+   }
+   if (!frames.size)
+      notes.push("Nessun light disponibile per calcolare l'integrazione.");
+   return { source, frames, notes };
+}
+
+const simbadTaps = [
+   "https://simbad.cfa.harvard.edu/simbad/sim-tap/sync",
+   "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
+];
+
+function simbadPage(name, host = simbadTaps[0]) {
+   return host.replace(/\/sim-tap\/sync$/, "/sim-id") + "?Ident=" + encodeURIComponent(line(name));
+}
+
+function catalogGet(url) {
+   const transfer = new NetworkTransfer;
+   transfer.setURL(url);
+   transfer.setConnectionTimeout(8);
+   const started = Date.now();
+   let data = new ByteArray;
+   transfer.onDownloadDataAvailable = chunk => {
+      if (data.length + chunk.length > 2000000)
+         return false;
+      data.add(chunk);
+      return true;
+   };
+   transfer.onTransferProgress = () => Date.now() - started < 15000;
+   if (!transfer.download() || transfer.responseCode !== 200)
+      throw new Error("Risposta del catalogo non disponibile (HTTP " + transfer.responseCode + ").");
+   return data.utf8ToString();
+}
+
+function simbadRows(host, query) {
+   const url = host + "?request=doQuery&lang=ADQL&format=json&query=" + encodeURIComponent(query);
+   const data = JSON.parse(catalogGet(url));
+   if (!Array.isArray(data.data))
+      throw new Error("Risposta SIMBAD non tabellare.");
+   return data.data;
+}
+
+function measuredNumber(value) {
+   if (value == null || value === "")
+      return null;
+   const result = Number(value);
+   return Number.isFinite(result) ? result : null;
+}
+
+function positive(value) {
+   const number = measuredNumber(value);
+   return number > 0 ? number : null;
+}
+
+function compactNumber(value) {
+   return String(Number(value.toPrecision(3)));
+}
+
+function distanceInParsecs(value, unit) {
+   const factor = { pc: 1, kpc: 1000, mpc: 1000000, ly: 1 / 3.26156, lyr: 1 / 3.26156 }
+      [textValue(unit).toLowerCase()];
+   return factor && positive(value) ? Number(value) * factor : null;
+}
+
+function lightYears(pc) {
+   const distance = pc * 3.26156;
+   if (distance >= 1000000)
+      return compactNumber(distance / 1000000) + " million light-years";
+   return compactNumber(distance) + " light-years";
+}
+
+function simbadObjectType(code) {
+   const names = {
+      G: "galaxy", AGN: "active galaxy", SyG: "Seyfert galaxy", QSO: "quasar",
+      HII: "H II region", PN: "planetary nebula", SNR: "supernova remnant",
+      EmN: "emission nebula", RNe: "reflection nebula", DNe: "dark nebula", Neb: "nebula",
+      OpC: "open cluster", GlC: "globular cluster", Cl: "star cluster", "Cl*": "star cluster", "**": "double star", "*": "star",
+      YSO: "young stellar object", WD: "white dwarf star"
+   };
+   return Object.prototype.hasOwnProperty.call(names, code) ? names[code] : "";
+}
+
+function xmlText(value) {
+   return value.replace(/&(?:amp|lt|gt|quot|apos);/g, entity =>
+      ({ "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&apos;": "'" })[entity]);
+}
+
+function nedMeasurements(xml) {
+   const values = {};
+   for (const [table] of xml.matchAll(/<TABLE\b[^>]*>[\s\S]*?<\/TABLE>/gi)) {
+      const row = /<TR\b[^>]*>([\s\S]*?)<\/TR>/i.exec(table);
+      if (!row)
+         continue;
+      const fields = [...table.matchAll(/<FIELD\b[^>]*\bname\s*=\s*["']([^"']+)["'][^>]*>/gi)];
+      const cells = [...row[1].matchAll(/<TD\b[^>]*?\/\s*>|<TD\b[^>]*>([\s\S]*?)<\/TD>/gi)];
+      fields.forEach((field, index) => {
+         if (cells[index])
+            values[xmlText(field[1]).toLowerCase().replace(/[^a-z]/g, "")] =
+               xmlText(cells[index][1] || "").trim();
+      });
+   }
+   const pc = distanceInParsecs(values.meandistance, "Mpc");
+   const major = positive(values.majoraxis);
+   const diameter = distanceInParsecs(values.physicalmajoraxis, "kpc");
+   return {
+      distance: pc ? "about " + lightYears(pc) + " (NED mean, redshift-independent)" : "",
+      angularSize: major ? compactNumber(major) + " arcsec along the major axis (NED)" : "",
+      physicalSize: diameter ? "about " + lightYears(diameter) + " along the major axis (NED)" : ""
+   };
+}
+
+function lookupPrimaryObject(name) {
+   const alias = line(name).slice(0, 100);
+   if (!alias)
+      throw new Error("Inserisci un nome catalogato nel campo Oggetto, per esempio IC 1396.");
+   const normalized = alias.replace(/\s+/g, " ");
+   const shorthand = /^(M|NGC|IC|HD|HIP|LDN|LBN|B)\s*0*(\d+)([A-Z]?)$/i.exec(normalized);
+   const forms = new Set([normalized, normalized.toUpperCase()]);
+   if (shorthand)
+      forms.add(shorthand[1].toUpperCase() + " " + shorthand[2] + shorthand[3].toUpperCase());
+   const literals = [...forms].map(form => "'" + form.replace(/'/g, "''") + "'").join(",");
+   const query = "SELECT TOP 3 b.oid,b.main_id,b.otype,b.plx_value,b.plx_err," +
+      "b.galdim_majaxis,b.galdim_minaxis FROM basic AS b JOIN ident AS i ON i.oidref=b.oid " +
+      "WHERE i.id IN (" + literals + ")";
+   let response = null;
+   let host = "";
+   for (const mirror of simbadTaps) {
+      try {
+         response = [...new Map(simbadRows(mirror, query).map(row => [row[0], row])).values()];
+         host = mirror;
+         break;
+      } catch (_) {
+         // The CDS operates multiple mirrors for this service.
+      }
+   }
+   const nedUrl = "https://ned.ipac.caltech.edu/NED::API/OverviewOfObject?TARGET=" + encodeURIComponent(alias);
+   if (response && response.length > 1)
+      throw new Error("Nome ambiguo in SIMBAD. Inserisci un identificatore più preciso.");
+   if (!response || !response.length) {
+      try {
+         const ned = nedMeasurements(catalogGet(nedUrl));
+         if (Object.values(ned).some(Boolean))
+            return { mainId: alias + " (NED)", details: {
+               ...ned, sources: "[NASA/IPAC NED](" + nedUrl + ")"
+            } };
+      } catch (_) {
+         // The user can retry with a different designation or fill the fields manually.
+      }
+      throw new Error(response ? "Nessuna misura trovata per questo nome. Controlla l’identificatore." :
+         "Ricerca SIMBAD non riuscita. Riprova o apri la scheda nel browser.");
+   }
+
+   const [oid, mainId, type, plx, err, major, minor] = response[0];
+   const details = {
+      type: simbadObjectType(type),
+      angularSize: positive(major) ? compactNumber(Number(major)) +
+         (positive(minor) ? " × " + compactNumber(Number(minor)) : "") + " arcmin (SIMBAD)" : "",
+      sources: "[SIMBAD](" + simbadPage(mainId, host) + ")"
+   };
+   if (Number.isSafeInteger(Number(oid)) && Number(oid) > 0) {
+      try {
+         const rows = simbadRows(host, "SELECT TOP 30 dist,unit,bibcode FROM mesDistance WHERE oidref=" +
+            Number(oid) + " ORDER BY bibcode DESC");
+         const usable = rows.map(([dist, unit, bib]) => ({ pc: distanceInParsecs(dist, unit), bib }))
+            .filter(row => row.pc);
+         if (usable.length) {
+            const values = usable.map(row => row.pc);
+            const first = Math.min(...values);
+            const last = Math.max(...values);
+            details.distance = first === last ? "about " + lightYears(first) + " (SIMBAD)" :
+               lightYears(first) + " to " + lightYears(last) + " (catalogued estimates in SIMBAD)";
+            for (const bib of new Set(usable.filter(row => row.pc === first || row.pc === last).map(row => row.bib))) {
+               if (/^[A-Za-z0-9.&]{19}$/.test(bib || ""))
+                  details.sources += " · [ADS " + bib + "](https://ui.adsabs.harvard.edu/abs/" +
+                     encodeURIComponent(bib) + "/abstract)";
+            }
+         }
+      } catch (_) {
+         // The basic object data remain available if the measurements query fails.
+      }
+   }
+   if (!details.distance && positive(plx) && positive(err) && Number(err) / Number(plx) <= 0.1)
+      details.distance = "about " + lightYears(1000 / Number(plx)) + " (from SIMBAD parallax)";
+   if (["galaxy", "active galaxy", "Seyfert galaxy"].includes(details.type)) {
+      try {
+         const ned = nedMeasurements(catalogGet(nedUrl));
+         const additions = Object.entries(ned).filter(([key, value]) => value && !details[key]);
+         if (additions.length) {
+            Object.assign(details, Object.fromEntries(additions));
+            details.sources += " · [NASA/IPAC NED](" + nedUrl + ")";
+         }
+      } catch (_) {
+         // An unavailable NED supplement does not invalidate the SIMBAD result.
+      }
+   }
+   return { mainId: line(mainId), catalogType: details.type || line(type), details };
+}
+
+function openNgcDetails(name) {
+   const id = /^(NGC|IC|M)\s*0*(\d+)([A-Z]?)$/i.exec(name);
+   if (!id)
+      return {};
+   const prefix = id[1].toUpperCase();
+   const where = prefix === "M" ? "messier_nr=" + Number(id[2]) :
+      "name='" + prefix + id[2].padStart(4, "0") + id[3].toUpperCase() + "'";
+   const query = "SELECT TOP 2 name,obj_type,constellation,maj_ax_deg,min_ax_deg FROM openngc.data WHERE " + where;
+   const rows = simbadRows("https://dc.g-vo.org/tap/sync", query);
+   if (rows.length !== 1)
+      return {};
+   const [, type, constellation, major, minor] = rows[0];
+   const types = {
+      OCl: "open cluster", GCl: "globular cluster", "Cl+N": "star cluster and nebula",
+      G: "galaxy", PN: "planetary nebula", HII: "H II region", DrkN: "dark nebula",
+      EmN: "emission nebula", Neb: "nebula", RfN: "reflection nebula", SNR: "supernova remnant"
+   };
+   const constellations = {
+      And:"Andromeda", Ant:"Antlia", Aps:"Apus", Aql:"Aquila", Aqr:"Aquarius", Ara:"Ara", Ari:"Aries",
+      Aur:"Auriga", Boo:"Boötes", Cae:"Caelum", Cam:"Camelopardalis", Cap:"Capricornus", Car:"Carina",
+      Cas:"Cassiopeia", Cen:"Centaurus", Cep:"Cepheus", Cet:"Cetus", Cha:"Chamaeleon", Cir:"Circinus",
+      CMa:"Canis Major", CMi:"Canis Minor", Cnc:"Cancer", Col:"Columba", Com:"Coma Berenices",
+      CrA:"Corona Australis", CrB:"Corona Borealis", Crt:"Crater", Cru:"Crux", Crv:"Corvus", CVn:"Canes Venatici",
+      Cyg:"Cygnus", Del:"Delphinus", Dor:"Dorado", Dra:"Draco", Equ:"Equuleus", Eri:"Eridanus",
+      For:"Fornax", Gem:"Gemini", Gru:"Grus", Her:"Hercules", Hor:"Horologium", Hya:"Hydra", Hyi:"Hydrus",
+      Ind:"Indus", Lac:"Lacerta", Leo:"Leo", Lep:"Lepus", Lib:"Libra", LMi:"Leo Minor", Lup:"Lupus", Lyn:"Lynx",
+      Lyr:"Lyra", Men:"Mensa", Mic:"Microscopium", Mon:"Monoceros", Mus:"Musca", Nor:"Norma", Oct:"Octans",
+      Oph:"Ophiuchus", Ori:"Orion", Pav:"Pavo", Peg:"Pegasus", Per:"Perseus", Phe:"Phoenix", Pic:"Pictor",
+      PsA:"Piscis Austrinus", Psc:"Pisces", Pup:"Puppis", Pyx:"Pyxis", Ret:"Reticulum", Scl:"Sculptor",
+      Sco:"Scorpius", Sct:"Scutum", Ser:"Serpens", Sex:"Sextans", Sge:"Sagitta", Sgr:"Sagittarius", Tau:"Taurus",
+      Tel:"Telescopium", TrA:"Triangulum Australe", Tri:"Triangulum", Tuc:"Tucana", UMa:"Ursa Major",
+      UMi:"Ursa Minor", Vel:"Vela", Vir:"Virgo", Vol:"Volans", Vul:"Vulpecula"
+   };
+   return {
+      type: types[type] || "",
+      constellation: constellations[constellation] || "",
+      angularSize: positive(major) ? compactNumber(major * 60) +
+         (positive(minor) ? " × " + compactNumber(minor * 60) : "") + " arcmin (OpenNGC)" : "",
+      sources: "[OpenNGC](https://dc.g-vo.org/tableinfo/openngc.data)"
+   };
+}
+
+const monkeyHeadNotes = {
+   constellation: "Orion",
+   composition: "Hydrogen gas ionized by ultraviolet radiation, with dense clouds of gas and dust.",
+   narrative: "The field around NGC 2175 includes the Monkey Head Nebula (NGC 2174), a star-forming cloud in Orion. Young, hot stars illuminate the surrounding hydrogen, while denser material stands out against the glowing gas.\n\nUltraviolet radiation and stellar winds erode the thinner parts of the cloud. The denser pockets resist longer, leaving pillars of gas and dust along the nebula’s rim.",
+   sources: "[NASA/Hubble – Monkey Head Nebula](https://science.nasa.gov/asset/hubble/ngc-2174/) · [Study of the embedded clusters](https://academic.oup.com/mnras/article/414/4/3769/1000710)"
+};
+
+const sourcedObjectNotes = {
+   NGC2174: { ...monkeyHeadNotes, type: "emission nebula", distance: "about 6,400 light-years (NASA/Hubble)" },
+   NGC2175: { ...monkeyHeadNotes, type: "star cluster in the Monkey Head Nebula field",
+      sizeContext: "NGC 2175 cluster" },
+   IC405: {
+      type: "emission and reflection nebula", constellation: "Auriga",
+      distance: "about 1,500 light-years", physicalSize: "about 5 light-years across",
+      composition: "Glowing gas and dust illuminated by the hot star AE Aurigae.",
+      narrative: "IC 405, the Flaming Star Nebula, surrounds the hot star AE Aurigae in Auriga. Gas energized by the star emits light, while nearby dust scatters its blue light. These two effects give the nebula its mix of glowing gas and reflection.",
+      sources: "[NASA Astronomy Picture of the Day](https://science.nasa.gov/image-article/apod-2020-january-7-ic-405-the-flaming-star-nebula/)"
+   },
+   IC1396A: {
+      type: "dark globule within the IC 1396 emission nebula", constellation: "Cepheus",
+      distance: "about 2,450 light-years", composition: "A dense cloud of gas and dust eroded by radiation from a nearby massive star.",
+      narrative: "The Elephant’s Trunk (IC 1396A) is a dense globule within the larger IC 1396 complex in Cepheus. Radiation and stellar winds from a nearby massive star strip away thinner gas. The densest material resists that erosion and shields gas behind it, shaping the elongated trunk.",
+      sources: "[NASA WISE / UC Berkeley](https://wise.ssl.berkeley.edu/sb/gallery_IC1396.html)"
+   },
+   NGC2157: {
+      type: "young star cluster in the Large Magellanic Cloud", constellation: "Dorado",
+      distance: "about 163,000 light-years (50 kpc adopted for the LMC in the cited study)",
+      narrative: "NGC 2157 is a young star cluster in the Large Magellanic Cloud. Hubble observations found that fainter, lower-mass stars are relatively more abundant farther from the centre than near the core. The cluster offers a view of how stars of different masses are distributed in a young system.",
+      sources: "[Photometry of LMC clusters, Table 1](https://www.aanda.org/articles/aa/pdf/2013/05/aa20659-12.pdf#page=10) · [Hubble study of NGC 2157](https://arxiv.org/abs/astro-ph/9710369)"
+   }
+};
+
+function enrichObject(name, result) {
+   const alias = catalogIdentifier(name) || name;
+   const known = sourcedObjectNotes[alias.toUpperCase().replace(/\s/g, "")];
+   let openNgc = {};
+   try {
+      openNgc = openNgcDetails(alias);
+   } catch (_) {
+      // The exact SIMBAD identification and sourced notes remain usable.
+   }
+   if (!result && !known && !Object.keys(openNgc).length)
+      return null;
+   const details = { ...(result ? result.details : {}) };
+   for (const [field, value] of Object.entries(openNgc))
+      if (field !== "sources" && value && !details[field])
+         details[field] = value;
+   if (openNgc.sources)
+      details.sources = [details.sources, openNgc.sources].filter(Boolean).join(" · ");
+   if (known) {
+      const earlier = details.sources;
+      Object.assign(details, known);
+      details.sources = [earlier, known.sources].filter(Boolean).join(" · ");
+   }
+   return { mainId: result ? line(result.mainId).replace(/\s+/g, " ") : alias,
+            catalogType: details.type || (result && result.catalogType), details };
+}
+
+function lookupObject(name) {
+   const alias = catalogIdentifier(name) || line(name);
+   let primary = null;
+   let failure = null;
+   try {
+      primary = lookupPrimaryObject(alias);
+   } catch (error) {
+      failure = error;
+   }
+   const result = enrichObject(alias, primary);
+   if (!result)
+      throw failure || new Error("Oggetto non trovato.");
+   return result;
+}
+
+const objectCache = new Map();
+
+function catalogIdentifier(value) {
+   const candidate = line(value).replace(/_/g, " ");
+   if (/\bflaming star nebula\b/i.test(candidate))
+      return "IC 405";
+   if (/\belephant[’']?s? trunk\b/i.test(candidate) && !/\bIC\s*1396\b(?!A)/i.test(candidate))
+      return "IC 1396A";
+   const match = /\b(M|NGC|IC|HD|HIP|LDN|LBN|B|Sh2)[\s-]*0*(\d+)([a-z]?)\b/i.exec(candidate);
+   if (!match)
+      return "";
+   const prefix = match[1].toUpperCase();
+   return prefix === "SH2" ? "Sh 2-" + match[2] + match[3] : prefix + " " + match[2] + match[3].toUpperCase();
+}
+
+function namedTarget(value) {
+   const name = line(value);
+   return /^(?:unknown|none|untitled|light(?: frame)?|master(?: light)?|final|integration|starry|deep sky)$/i.test(name)
+      ? "" : name;
+}
+
+function catalogName(value) {
+   const label = namedTarget(value);
+   return catalogIdentifier(label) || label;
+}
+
+function objectNames(records) {
+   const names = new Map();
+   for (const metadata of records) {
+      const name = metadata ? catalogName(metadata.object) : "";
+      if (name)
+         names.set(targetKey(name), name);
+   }
+   return [...names.values()];
+}
+
+function openMasterSubject(view) {
+   const candidates = [];
+   const image = view.image;
+   const final = viewMetadata(view);
+   for (const window of ImageWindow.windows) {
+      if (window.mainView.id === view.id)
+         continue;
+      const metadata = viewMetadata(window.mainView);
+      if (!metadata.object)
+         continue;
+      const master = /^master[\s_-]*light/i.test(metadata.type) || (window.filePath && masterName(window.filePath));
+      const source = window.mainView.image;
+      const sameSize = source.width === image.width && source.height === image.height;
+      const validCenters = [final.ra, final.dec, metadata.ra, metadata.dec].every(value => numeric(value) !== null);
+      const distance = validCenters ? Math.hypot(
+         ((Number(final.ra) - Number(metadata.ra) + 540) % 360 - 180) * Math.cos(Number(final.dec) * Math.PI / 180),
+         Number(final.dec) - Number(metadata.dec)) : null;
+      candidates.push({ metadata, master, matches: distance === null ? sameSize : distance <= 0.2 });
+   }
+   const matched = objectNames(candidates.filter(candidate => candidate.master && candidate.matches)
+      .map(candidate => candidate.metadata));
+   if (matched.length)
+      return matched.length === 1 ? matched[0] : "";
+   const names = objectNames(candidates.map(candidate => candidate.metadata));
+   return names.length === 1 && candidates.some(candidate => candidate.master) &&
+      ![final.ra, final.dec].every(value => numeric(value) !== null) ? names[0] : "";
+}
+
+function findObject(image, masters, frames, subject, openName = "") {
+   const preferred = catalogName(subject) || catalogName(image.m.object);
+   if (preferred)
+      return preferred;
+   const names = objectNames([...masters.map(record => record.m), ...Array.from(frames.values(), frame => frame.m)]);
+   if (names.length)
+      return names.length === 1 ? names[0] : "";
+   return openName || catalogIdentifier(image.file ? basename(image.file) : "") || catalogIdentifier(image.id);
+}
+
+function objectDetailsFor(name, draft, lookup = lookupObject) {
+   const details = { ...draft };
+   if (!name)
+      return { details, status: "Oggetto di catalogo non identificato." };
+   const key = targetKey(name.replace(/\s+/g, " "));
+   try {
+      if (!objectCache.has(key))
+         objectCache.set(key, lookup(name));
+      const result = objectCache.get(key);
+      const add = Object.entries(result.details).filter(([field, value]) =>
+         field !== "sources" && value && !line(details[field]));
+      for (const [field, value] of add)
+         details[field] = value;
+      const source = result.details.sources;
+      if (source && (add.length || !details.sources) && !textValue(details.sources).includes(source))
+         details.sources = [details.sources, source].filter(Boolean).join(" · ");
+      return { details, status: [result.mainId, result.catalogType, add.length + " campi aggiunti"]
+         .filter(Boolean).join(" · ") };
+   } catch (error) {
+      return { details, status: "Ricerca per " + name + " · " + String(error) };
+   }
+}
+
+function filterBand(name) {
+   const key = line(name).normalize("NFKC").toLowerCase()
+      .replace(/α/g, "alpha").replace(/β/g, "beta");
+   const compact = key.replace(/[^a-z0-9]/g, "");
+   if (/^(?:none|nocamfilter|nofilter|unfiltered)$/.test(compact))
+      return "unfiltered";
+   if (!compact || /^(?:no|clear|osc)$/.test(compact))
+      return "";
+   if (/\b(?:dual|tri|quad|multi)[\s-]*band\b|\bnarrow[\s-]*band\b/.test(key) ||
+       /(?:lenhance|lextreme|lultimate|lsynergy|lpara|sv220|alpt|antliatriband|nbz|nb1|nb2|nb3|nbx)/.test(compact))
+      return "narrowband";
+   if (/(?:halpha|hbeta|oxygeniii|sulfurii)/.test(compact) ||
+       /\b(?:ha|halpha|hbeta|hb|o3|oiii|s2|sii|nii|heii|sho|hoo)(?:\b|[0-9]+(?:\.[0-9]+)?\s*nm)/.test(key))
+      return "narrowband";
+   if (/^(?:l|r|g|b|rgb|lrgb|lum|luminance|red|green|blue|uvcut|ircut|uvircut)$/.test(compact) ||
+       /\bbroad[\s-]*band\b/.test(key) || /(?:optolonglpro|^lpro$|astronomikcls)/.test(compact))
+      return "broadband";
+   return "";
+}
+
+function captureDates(stats) {
+   const dates = [...new Set(stats.groups.map(group => group.row[0]).filter(Boolean))].sort();
+   if (!dates.length)
+      return "";
+   const months = ["January", "February", "March", "April", "May", "June",
+                   "July", "August", "September", "October", "November", "December"];
+   const datesWithParts = dates.map(date => date.split("-").map(Number));
+   const [firstYear, firstMonth, firstDay] = datesWithParts[0];
+   const [lastYear, lastMonth, lastDay] = datesWithParts[datesWithParts.length - 1];
+   const end = months[lastMonth - 1] + " " + lastDay + ", " + lastYear;
+   if (dates.length === 1)
+      return "on **" + end + "**";
+   const start = months[firstMonth - 1] + " " + firstDay;
+   if (firstYear === lastYear && firstMonth === lastMonth)
+      return "during sessions from **" + start + "–" + lastDay + ", " + lastYear + "**";
+   return "during sessions from **" + start + ", " + firstYear + "** to **" + end + "**";
+}
+
+function describeObject(target, details) {
+   const narrative = textValue(details.notes) || textValue(details.narrative);
+   if (narrative || !target)
+      return narrative;
+   const type = line(details.type);
+   const constellation = line(details.constellation);
+   const location = constellation ? " in the constellation " + constellation : "";
+   let text = "**" + target + "**";
+   if (type)
+      text += " is " + (/^(?:[aeiou]|H II\b)/i.test(type) ? "an " : "a ") + type + location + ".";
+   else if (location)
+      text += " lies" + location + ".";
+   if (/emission nebula|^H II region/i.test(type))
+      text += " Light from ionized gas traces the parts of the cloud exposed to ultraviolet radiation from nearby stars.";
+   else if (/reflection nebula/i.test(type))
+      text += " The surrounding dust is visible because it scatters light from nearby stars.";
+   else if (/dark nebula|dark globule/i.test(type))
+      text += " Dense dust absorbs light from the background, making the cloud visible in silhouette.";
+   else if (/planetary nebula/i.test(type))
+      text += " Its glow comes from gas shed by an ageing star and ionized by the hot remnant at the centre.";
+   else if (/supernova remnant/i.test(type))
+      text += " Its structure traces the expanding debris of a stellar explosion and its interaction with surrounding gas.";
+   else if (/open cluster/i.test(type))
+      text += " The cluster brings together stars that formed from the same cloud and now share a region of the Galactic disk.";
+   else if (/globular cluster/i.test(type))
+      text += " Gravity holds its stars in a compact, roughly spherical concentration toward the core.";
+   return text;
+}
+
+function makePost(image, stats, target, details, acquisition, asiair) {
+   const sections = [];
+   const narrative = describeObject(target, details);
+   if (narrative)
+      sections.push(narrative);
+
+   const objectFacts = [];
+   for (const [key, label] of [
+      ["distance", "Distance from Earth"], ["angularSize", "Apparent size"],
+      ["physicalSize", "Physical size"], ["composition", "Composition and emission"], ["sources", "Sources"]
+   ]) {
+      const value = line(details[key]);
+      if (value) {
+         const context = (key === "angularSize" || key === "physicalSize" || key === "distance") ?
+            line(details.sizeContext) : "";
+         objectFacts.push("- **" + label + (context ? " (" + context + ")" : "") + ":** " + value);
+      }
+   }
+   if (objectFacts.length)
+      sections.push("**About the object**\n\n" + objectFacts.join("\n"));
+
+   const metadata = stats.groups.length ? stats.groups.map(group => group.m) : [image.m];
+   const distinct = (key, suffix = "") => {
+      const values = [...new Set(metadata.map(m => line(m[key])).filter(Boolean))];
+      if (!values.length && key !== "filter" && line(image.m[key]))
+         values.push(line(image.m[key]));
+      return values.map(value => value + suffix).join(", ");
+   };
+   const headerFilters = new Set(metadata.map(m => line(m.filter)).filter(Boolean));
+   const filterOverride = headerFilters.size > 1 ? "" : line(acquisition.filter);
+   const filter = filterOverride || distinct("filter");
+   const dates = captureDates(stats);
+   if (dates || filter) {
+      const start = dates && stats.missingDates ? "Dated frames were captured" : "Captured";
+      sections.push([start, dates, filter ? "using **" + filter + "**" : ""].filter(Boolean).join(" ") + ".");
+   }
+   if (textValue(acquisition.captureNotes))
+      sections.push(textValue(acquisition.captureNotes));
+
+   const equipment = [];
+   const add = (label, value) => {
+      if (value)
+         equipment.push("- **" + label + ":** " + value);
+   };
+   add("Imaging telescope", line(acquisition.telescope) || distinct("telescope"));
+   add("Imaging camera", line(acquisition.camera) || distinct("camera"));
+   add("Imaging focal length", distinct("focal", " mm"));
+   add("Mount", line(acquisition.mount));
+   add("Guide scope", line(acquisition.guideScope));
+   add("Guide camera", line(acquisition.guideCamera) || (asiair ? asiair.guideCameras.join(", ") : ""));
+   add("Imaging filter", filter);
+   const classified = [...new Set((filterOverride ? [filterOverride] : [...headerFilters]).map(filterBand))];
+   const bands = classified.filter(Boolean);
+   if (bands.length)
+      add("Filter band", bands.join(" and ") + (classified.includes("") ? " (other filters unclassified)" : ""));
+   add("Acquisition and guiding control", line(acquisition.control) ||
+      (asiair && asiair.matches.length ? "ASIAIR" : ""));
+
+   const exposures = new Map();
+   for (const group of stats.groups) {
+      const [, , duration, iso, binning, gain, cooling] = group.row;
+      const label = [
+         filterOverride || line(group.filterName), binning ? "binning " + binning + "×" + binning : "",
+         gain !== "" ? "gain " + gain : "", iso ? "ISO " + iso : "",
+         group.m.offset ? "offset " + line(group.m.offset) : "", cooling !== "" ? cooling + " °C" : ""
+      ].filter(Boolean).join(", ");
+      const key = JSON.stringify([duration, label]);
+      if (!exposures.has(key))
+         exposures.set(key, { duration, label, count: 0 });
+      exposures.get(key).count += group.count;
+   }
+   for (const { duration, label, count } of exposures.values())
+      add("Sub-exposures", count + " × " + duration + " s" + (label ? ", " + label : ""));
+   if (stats.count)
+      add("Total integration", formatTime(stats.duration) + " across " + stats.count +
+         (stats.count === 1 ? " light frame" : " light frames"));
+   add("Dithering", line(acquisition.dithering));
+   add("Guide exposures", line(acquisition.guideExposures) || (asiair && asiair.guideExposures.length ?
+      asiair.guideExposures.map(value => value + " s").join(", ") + " (PHD2 logged)" : ""));
+   if (equipment.length)
+      sections.push("**Equipment and acquisition**\n\n" + equipment.join("\n"));
+   if (asiair && (asiair.valid || asiair.dropped || asiair.dithers)) {
+      const guide = [];
+      if (asiair.valid)
+         guide.push("PHD2 recorded **" + asiair.total.toFixed(2) + "″ total guiding RMS** (" +
+            asiair.ra.toFixed(2) + "″ RA, " + asiair.dec.toFixed(2) + "″ Dec) across " +
+            asiair.valid + " samples during " + asiair.coveredLights + " matched light exposures.");
+      if (asiair.dropped)
+         guide.push("PHD2 logged " + asiair.dropped + " dropped guide frames during the measured exposures.");
+      if (asiair.dithers)
+         guide.push("ASIAIR logged " + asiair.dithers + " dither events in short gaps between selected lights.");
+      sections.push(guide.join(" "));
+   }
+   if (textValue(acquisition.guidingNotes))
+      sections.push(textValue(acquisition.guidingNotes));
+
+   return sections.length ? sections.join("\n\n") + "\n" : "";
+}
+
+function logTime(text, offset) {
+   const match = /(\d{4})[/-](\d{2})[/-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?/.exec(text);
+   if (!match)
+      return NaN;
+   const [, year, month, day, hour, minute, second, fraction] = match;
+   const stamp = year + "-" + month + "-" + day + "T" + hour + ":" + minute + ":" + second +
+      "." + (fraction || "").slice(0, 3).padEnd(3, "0");
+   return Date.parse(stamp + offset);
+}
+
+function fitsTime(value) {
+   const stamp = textValue(value);
+   const zone = /Z|[+-]\d{2}:?\d{2}$/i.exec(stamp);
+   return logTime(stamp, zone ? zone[0] : "Z");
+}
+
+function asioffset(value) {
+   const offset = textValue(value).replace(/^UTC/i, "").trim();
+   if (offset && !/^(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)$/.test(offset))
+      throw new Error("Indica il fuso dei log come +01:00, +02:00 o Z. Vuoto usa il fuso locale del PC.");
+   return offset;
+}
+
+function captureFileId(path) {
+   return basename(path).replace(/\.(?:fit|fits|fts|xisf)$/i, "")
+      .replace(/(?:_(?:c|cc|d|r|a|ln))+$/i, "").toLowerCase();
+}
+
+function acquisitionMetadata(row, settings) {
+   const labels = {
+      mount: "mount(?: model| name)?", telescope: "(?:imaging |main )?telescope",
+      camera: "main camera|imaging camera", guideCamera: "guide camera",
+      guideScope: "guide scope|guide telescope|guide focal length",
+      filter: "filter name|imaging filter|filter",
+      dithering: "dithering cadence|dither interval|dither every"
+   };
+   const payload = row.replace(/^\d{4}[/-]\d{2}[/-]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?\s*/, "")
+      .replace(/^\[[^\]]+\]\s*/, "");
+   for (const [field, label] of Object.entries(labels)) {
+      const match = new RegExp("^(?:" + label + ")\\s*[:=]\\s*(.+)", "i").exec(payload);
+      if (match)
+         settings[field] = line(match[1]);
+   }
+}
+
+function readAutorun(content, offset, path) {
+   const exposures = [];
+   const dithers = [];
+   let object = "";
+   let light = null;
+   let current = null;
+   let settings = {};
+   for (const row of content.split(/\r?\n/)) {
+      acquisitionMetadata(row, settings);
+      const time = logTime(row, offset);
+      if (!Number.isFinite(time))
+         continue;
+      const start = /\[(?:Autorun|Plan)\|(?:Begin|Start)\]\s+(.+?)\s+(?:Start|Begin)\s*$/i.exec(row);
+      if (start) {
+         object = start[1];
+         settings = { ...settings };
+         light = null;
+         current = null;
+      }
+      const series = /\bshooting\s+\d+\s+(light|dark|bias|flat)\s+frames?\b/i.exec(row);
+      if (series)
+         light = series[1].toLowerCase() === "light";
+      const shot = /\b(?:Exposure|Exposing)\s+([\d.]+)\s*s\s*(?:[,–-]\s*)?(?:image|frame)\s*#?\s*\d+/i.exec(row);
+      if (shot) {
+         current = { time, duration: Number(shot[1]), object, light, path, failed: false, settings: { ...settings } };
+         exposures.push(current);
+      }
+      const filename = /(?:^|[\\/\s"'])(Light[_-][^\\/"']*?\.(?:fit|fits|fts|xisf))(?=$|[\s"'.,;])/i.exec(row);
+      if (current && filename) {
+         current.fileId = captureFileId(filename[1]);
+         current.light = true;
+      }
+      if (current && /(?:exposure|shooting|capture).{0,30}(?:fail|abort)|(?:fail|abort).{0,20}(?:exposure|shooting|capture)/i.test(row))
+         current.failed = true;
+      if (/\[Guide\]\s+Dither(?:\s|$)/i.test(row))
+         dithers.push(time);
+   }
+   return { exposures: exposures.filter(shot => !shot.failed && shot.light !== false), dithers };
+}
+
+function readGuideLog(content, offset, path) {
+   const blocks = [];
+   let block = null;
+   let columns = null;
+   let settling = false;
+   for (const row of content.split(/\r?\n/)) {
+      const pixelScale = /\bPixel scale\s*=\s*([\d.]+)/i.exec(row);
+      if (pixelScale) {
+         if (block) {
+            block.scale = positive(pixelScale[1]);
+            const focal = /\bFocal length\s*=\s*([\d.]+)\s*mm\b/i.exec(row);
+            if (focal && positive(focal[1]))
+               block.focal = focal[1];
+         }
+      }
+      if (/^Guiding Begins at\b/i.test(row)) {
+         const start = logTime(row, offset);
+         block = Number.isFinite(start) ? { start, path, scale: null, samples: [], exposure: null, camera: "" } : null;
+         if (block)
+            blocks.push(block);
+         columns = null;
+         settling = false;
+      } else if (block && /^Guiding Ends at\b/i.test(row)) {
+         block = null;
+      } else if (block && /^Focal length\s*=|^Pixel scale\s*=|^Mount\s*=|^Dither\s*=/i.test(row)) {
+         const focal = /\bFocal length\s*=\s*([\d.]+)\s*mm\b/i.exec(row);
+         const mount = /^Mount\s*=\s*([^,]+)/i.exec(row);
+         const axes = /^Dither\s*=\s*(both axes|RA only|RA axis only)/i.exec(row);
+         if (focal && positive(focal[1]))
+            block.focal = focal[1];
+         if (mount && !/on-camera|on camera|simulator|none/i.test(mount[1]))
+            block.mount = line(mount[1]);
+         if (axes)
+            block.axes = axes[1];
+      } else if (block && /^Camera\s*=/i.test(row)) {
+         block.camera = line(row.slice(row.indexOf("=") + 1).split(",")[0]);
+      } else if (block && /^Exposure\s*=\s*[\d.]+\s*ms\b/i.test(row)) {
+         block.exposure = Number(row.match(/[\d.]+/)[0]) / 1000;
+      } else if (block && /^Frame,Time,/i.test(row)) {
+         columns = row.toLowerCase().split(",").map(value => value.trim());
+      } else if (block && /^(?:INFO:\s*)?DITHER\b|settling (?:started|begins)|settle begin/i.test(row)) {
+         settling = true;
+      } else if (block && /settling (?:complete|finished|ended|done|failed)|settle done/i.test(row)) {
+         settling = false;
+      } else if (block && columns && /^\d+,/.test(row) && !settling) {
+         const cells = row.split(",");
+         const field = name => cells[columns.indexOf(name)];
+         const elapsed = measuredNumber(field("time"));
+         if (elapsed === null || elapsed < 0)
+            continue;
+         const time = block.start + elapsed * 1000;
+         if (/\bDROP\b/i.test(field("mount") || "")) {
+            block.samples.push({ time, dropped: true });
+            continue;
+         }
+         if (!/\bMount\b/i.test(field("mount") || ""))
+            continue;
+         const ra = measuredNumber(field("rarawdistance"));
+         const dec = measuredNumber(field("decrawdistance"));
+         const error = measuredNumber(field("errorcode"));
+         if (ra !== null && dec !== null && (error === null || error === 0))
+            block.samples.push({ time, ra, dec });
+      }
+   }
+   return blocks;
+}
+
+function correlateAsiair(frames, sources, offset, target) {
+   const captures = [];
+   const guide = [];
+   const dithers = new Set();
+   for (const { path, content } of sources) {
+      if (/^\s*PHD2 version|^Guiding Begins at\b/im.test(content)) {
+         guide.push(...readGuideLog(content, offset, path));
+      } else {
+         const run = readAutorun(content, offset, path);
+         captures.push(...run.exposures);
+         run.dithers.forEach(time => dithers.add(time));
+      }
+   }
+   captures.sort((a, b) => a.time - b.time);
+   const windows = [];
+   const matches = [];
+   const cover = new Set();
+   const byName = new Map();
+   for (const shot of captures) {
+      if (!shot.fileId)
+         continue;
+      if (!byName.has(shot.fileId))
+         byName.set(shot.fileId, new Map());
+      byName.get(shot.fileId).set(shot.time, shot);
+   }
+   for (const frame of frames.values()) {
+      if (!frame.m || frame.error)
+         continue;
+      const duration = positive(numeric(frame.m.exposure));
+      if (duration === null)
+         continue;
+      const targetName = frame.m.object || target;
+      const targetId = targetKey(catalogIdentifier(targetName) || targetName);
+      let start = fitsTime(frame.m.date);
+      const named = [...(byName.get(captureFileId(frame.path)) || new Map()).values()]
+         .filter(shot => Math.abs(shot.duration - duration) <= 0.6)
+         .filter(shot => !Number.isFinite(start) || Math.abs(shot.time - start) <= 60000);
+      if (!Number.isFinite(start) && named.length === 1)
+         start = named[0].time;
+      if (!Number.isFinite(start))
+         continue;
+      windows.push({ start, end: start + duration * 1000, path: frame.path, targetId,
+                     named: named.length === 1 ? named[0] : null });
+   }
+   windows.sort((a, b) => a.start - b.start);
+   let firstCapture = 0;
+   const settings = new Map();
+   for (const window of windows) {
+      while (firstCapture < captures.length && captures[firstCapture].time < window.start - 8000)
+         ++firstCapture;
+      const candidates = new Map();
+      for (let i = firstCapture; i < captures.length && captures[i].time <= window.start + 8000; ++i) {
+         const shot = captures[i];
+         const shotId = targetKey(catalogIdentifier(shot.object) || shot.object);
+         if (window.targetId && shotId && shotId !== window.targetId)
+            continue;
+         if (shot.light !== true && !(shotId && shotId === window.targetId))
+            continue;
+         if (Math.abs(shot.duration - (window.end - window.start) / 1000) > 0.6)
+            continue;
+         candidates.set(shot.time, shot);
+      }
+      const shot = window.named || (candidates.size === 1 ? candidates.values().next().value : null);
+      if (shot) {
+         matches.push({ frame: window.path, log: shot.path, start: window.start, settings: shot.settings,
+                        method: window.named ? "nome del file" : "orario e durata" });
+         for (const [key, value] of Object.entries(shot.settings)) {
+            if (!settings.has(key))
+               settings.set(key, new Set());
+            settings.get(key).add(value);
+         }
+      }
+   }
+   const samples = new Map();
+   const guideExposures = new Set();
+   const guideCameras = new Set();
+   const guideFocals = new Set();
+   const mounts = new Set();
+   const ditherAxes = new Set();
+   let overlappingGuide = false;
+   for (const block of guide) {
+      let i = 0;
+      for (const sample of block.samples) {
+         while (i < windows.length && windows[i].end < sample.time)
+            ++i;
+         if (i === windows.length)
+            break;
+         if (sample.time < windows[i].start)
+            continue;
+         overlappingGuide = true;
+         if (block.exposure)
+            guideExposures.add(block.exposure);
+         if (block.camera)
+            guideCameras.add(block.camera);
+         if (block.mount)
+            mounts.add(block.mount);
+         if (block.focal)
+            guideFocals.add(block.focal);
+         if (block.axes)
+            ditherAxes.add(block.axes);
+         if (block.scale === null && !sample.dropped)
+            continue;
+         cover.add(windows[i].path);
+         if (!samples.has(sample.time))
+            samples.set(sample.time, { ...sample, scale: block.scale });
+      }
+   }
+   let raSq = 0, decSq = 0, valid = 0, dropped = 0;
+   for (const sample of samples.values()) {
+      if (sample.dropped) {
+         ++dropped;
+         continue;
+      }
+      raSq += (sample.ra * sample.scale) ** 2;
+      decSq += (sample.dec * sample.scale) ** 2;
+      ++valid;
+   }
+   const acquisitionDithers = [...dithers].filter(time =>
+      windows.some((window, i) => i + 1 < windows.length && time > window.end &&
+         time < windows[i + 1].start && windows[i + 1].start - window.end < 180000));
+   return {
+      matches, overlappingGuide, windowCount: windows.length, coveredLights: cover.size, valid, dropped,
+      dithers: acquisitionDithers.length, guideExposures: [...guideExposures], guideCameras: [...guideCameras],
+      guideFocals: [...guideFocals], mounts: [...mounts], ditherAxes: [...ditherAxes],
+      settings: Object.fromEntries([...settings].map(([key, values]) => [key, [...values].join(", ")])),
+      ra: valid ? Math.sqrt(raSq / valid) : null,
+      dec: valid ? Math.sqrt(decSq / valid) : null,
+      total: valid ? Math.sqrt((raSq + decSq) / valid) : null
+   };
+}
+
+function asiairLogName(path) {
+   return /(?:asiair|autorun|plan|phd2|guidelog).*\.(?:log|txt)$/i.test(basename(path)) &&
+      !/debug/i.test(basename(path));
+}
+
+function asiairDirectories(folder, locations) {
+   if (folder) {
+      const children = filesIn(folder, "*", true);
+      return uniquePaths([folder, ...children, ...children.flatMap(dir => filesIn(dir, "*", true))]);
+   }
+   const roots = uniquePaths(locations.filter(Boolean));
+   return uniquePaths(roots.flatMap(dir => {
+      const isLog = child => /^(?:asiair[ _-]*)?logs?$/i.test(basename(child));
+      const children = filesIn(dir, "*", true);
+      const deviceFolders = children.filter(child => /^(?:asiair|emmc[ _-]*images|images)$/i.test(basename(child)));
+      const logs = [...children.filter(isLog), ...deviceFolders.flatMap(device => filesIn(device, "*", true).filter(isLog))];
+      return [dir, ...logs, ...logs.flatMap(log => filesIn(log, "*", true))];
+   }));
+}
+
+function asiairSources(folder, locations = []) {
+   return uniquePaths(asiairDirectories(folder, locations).flatMap(dir =>
+      filesIn(dir, "*", false).filter(asiairLogName)));
+}
+
+function asiairLocations(image, inputs, workFolder) {
+   return uniquePaths([workFolder, ...(image.file ? parentDirectories(File.extractDirectory(image.file), 4) : []),
+      ...uniquePaths([...inputs.frames.keys()].slice(0, 40).map(path => File.extractDirectory(path)))
+         .flatMap(folder => parentDirectories(folder, 4))
+   ].filter(dir => dir && pathKey(dir) !== pathKey(File.homeDirectory)));
+}
+
+function asiairReport(folder, offset, inputs, target, locations = []) {
+   const sources = asiairSources(folder, locations);
+   if (!folder && !sources.length)
+      return null;
+   const errors = [];
+   const files = sources.flatMap(path => {
+      try {
+         return [{ path, content: File.readTextFile(path) }];
+      } catch (error) {
+         errors.push(path + " · " + error);
+         return [];
+      }
+   });
+   let clock = offset ? "UTC " + offset : "Fuso locale del PC alle date osservate";
+   let correlation = correlateAsiair(inputs.frames, files, offset, target);
+   if (!offset) {
+      const utc = correlateAsiair(inputs.frames, files, "Z", target);
+      if (utc.matches.length > correlation.matches.length ||
+          (!utc.matches.length && !correlation.matches.length && utc.coveredLights && !correlation.coveredLights)) {
+         clock = "UTC, scelto in base alla corrispondenza con i light";
+         correlation = utc;
+      }
+   }
+   return { ...correlation, sources, errors, clock };
+}
+
+function makeReports(image, masters, inputs, stats, subject, details, acquisition, asiair) {
+   const target = line(subject) || line(image.m.object);
+   const version = [CoreApplication.versionMajor, CoreApplication.versionMinor,
+      CoreApplication.versionRelease].join(".") + "-" + CoreApplication.versionRevision;
+   const detail = ["Dettaglio locale · AstroBin Export", "PixInsight " + version, ""];
+   const records = new Map([image, ...masters].map(record => [record.id, record]));
+   for (const record of records.values()) {
+      detail.push("IMMAGINE " + record.id, record.file || "(vista non salvata)", record.dimensions,
+                  "");
+      if (record.astrometry)
+         detail.push("SOLUZIONE ASTROMETRICA", record.astrometry.trim(), "");
+      detail.push("KEYWORD FITS");
+      for (const k of record.keywords)
+         detail.push(line(k.name) + " | " + line(k.value) + " | " + line(k.comment));
+      detail.push("", "METADATI ACQUISIZIONE E COORDINATE", JSON.stringify(record.m, null, 2), "");
+   }
+   detail.push("SUBFRAME · " + inputs.source, ...inputs.notes);
+   if (stats.failures.length)
+      detail.push("Light esclusi dal totale e dal CSV · " + stats.failures.length);
+   if (stats.missingDates)
+      detail.push("Light con data non disponibile · " + stats.missingDates);
+   const unmapped = [...new Set(stats.groups.filter(group => group.filterName && !group.row[1])
+      .map(group => group.filterName))];
+   if (unmapped.length)
+      detail.push("Filtri da associare nei dati AstroBin · " + unmapped.join(", "));
+   for (const frame of inputs.frames.values())
+      detail.push("", frame.path, frame.error || "", frame.m ? JSON.stringify(frame.m) : "");
+
+   if (asiair) {
+      detail.push("", "INCROCIO ASIAIR / PHD2", asiair.clock,
+         "Pose con orari FITS/XISF validi · " + asiair.windowCount,
+         "Pose corrispondenti in Autorun/Plan · " + asiair.matches.length,
+         "Pose coperte dai campioni di guida · " + asiair.coveredLights,
+         "Campioni validi · " + asiair.valid, "Campioni scartati PHD2 · " + asiair.dropped,
+         "Dither tra light selezionati · " + asiair.dithers,
+         "File analizzati", ...asiair.sources, ...asiair.errors);
+      if (asiair.overlappingGuide && !asiair.valid)
+         detail.push("Guida sovrapposta alle pose senza scala o campioni validi per RMS in arcosecondi.");
+      for (const match of asiair.matches)
+         detail.push(new Date(match.start).toISOString() + " | " + match.frame + " | " + match.log);
+   }
+
+   const csv = ["date,filter,number,duration,iso,binning,gain,sensorCooling"];
+   for (const group of stats.groups) {
+      const [date, filter, duration, iso, binning, gain, cooling] = group.row;
+      csv.push([date, filter, group.count, duration, iso, binning, gain, cooling].join(","));
+   }
+   return { post: makePost(image, stats, target, details, acquisition || {}, asiair), detail: detail.join("\n") + "\n",
+            csv: stats.count ? csv.join("\r\n") + "\r\n" : "" };
+}
+
+function autoAcquisition(image, inputs, asiair) {
+   const metadata = Array.from(inputs.frames.values(), frame => frame.m).filter(Boolean);
+   const values = key => [...new Set(metadata.map(record => line(record[key])).filter(Boolean))].join(", ") || line(image.m[key]);
+   const settings = asiair ? asiair.settings : {};
+   const guideExposure = values("guideExposure") || (asiair ? asiair.guideExposures.join(", ") : "");
+   const guideGain = values("guideGain");
+   const exposure = guideExposure ? guideExposure + (/^\d+(?:[.,]\d+)?(?:, \d+(?:\.\d+)?)*$/.test(guideExposure) ? " s" : "") : "";
+   const dither = [settings.dithering, asiair ? asiair.ditherAxes.join(", ") : ""].filter(Boolean).join(", ");
+   return {
+      telescope: values("telescope") || settings.telescope || "",
+      camera: values("camera") || settings.camera || "",
+      filter: values("filter") || settings.filter || "",
+      mount: values("mount") || settings.mount || (asiair ? asiair.mounts.join(", ") : ""),
+      guideScope: values("guideScope") || settings.guideScope ||
+         (asiair ? asiair.guideFocals.map(value => value + " mm focal length").join(", ") : ""),
+      guideCamera: values("guideCamera") || settings.guideCamera ||
+         (asiair ? asiair.guideCameras.join(", ") : ""),
+      control: (asiair && asiair.matches.length) || /ASIAIR/i.test(values("control")) ? "ASIAIR" : "",
+      dithering: dither,
+      guideExposures: [exposure, guideGain ? "gain " + guideGain : ""].filter(Boolean).join(", ")
+   };
+}
+
+function prepareReport(view, options) {
+   const image = inspectView(view);
+   const masters = options.masters.map(path => inspectMaster(path));
+   const inputs = readInputs(image, masters, options.manual);
+   const name = findObject(image, masters, inputs.frames, options.subject, openMasterSubject(view));
+   const asiair = asiairReport(options.asiairFolder, asioffset(options.asiairOffset), inputs, name,
+      asiairLocations(image, inputs, options.workingFolder));
+   if (asiair) {
+      for (const match of asiair.matches) {
+         const frame = inputs.frames.get(pathKey(match.frame));
+         if (frame && frame.m && !frame.m.filter && match.settings.filter)
+            frame.m.filter = match.settings.filter;
+      }
+   }
+   const acquisition = autoAcquisition(image, inputs, asiair);
+   return { image, masters, inputs, name, asiair, acquisition };
+}
+
+function exportReport(view, options, output) {
+   const { image, masters, inputs, name, asiair, acquisition } = prepareReport(view, options);
+   const stats = summarize(inputs.frames, options.filterIds);
+   const catalog = options.autoCatalog === false ? { details: options.details || {}, status: "" } :
+      objectDetailsFor(name, options.details || {});
+   const overrides = Object.fromEntries(Object.entries(options.acquisition || {}).filter(([, value]) => line(value)));
+   const reports = makeReports(image, masters, inputs, stats, options.subject || name, catalog.details,
+      { ...acquisition, ...overrides }, asiair);
+   if (catalog.status)
+      reports.detail += "\nCATALOGO ASTRONOMICO · " + catalog.status + "\n";
+   for (const log of options.logs || []) {
+      reports.detail += "\n\nDOCUMENTAZIONE WBPP · " + log + "\n";
+      try {
+         reports.detail += File.readTextFile(log);
+      } catch (error) {
+         reports.detail += "File WBPP non leggibile: " + error;
+      }
+   }
+   const stem = image.id.slice(0, 72) + "-AstroBin-" + new Date().toISOString().replace(/[:.]/g, "-");
+   let folder = output.replace(/\/$/, "") + "/" + stem;
+   for (let n = 2; File.directoryExists(folder) || File.exists(folder); ++n)
+      folder = output.replace(/\/$/, "") + "/" + stem + "-" + n;
+   File.createDirectory(folder, false);
+   File.writeFile(folder + "/Post-AstroBin.txt", ByteArray.stringToUTF8(reports.post));
+   File.writeFile(folder + "/Dettaglio-locale.txt", ByteArray.stringToUTF8(reports.detail));
+   if (reports.csv)
+      File.writeFile(folder + "/Acquisizioni-AstroBin.csv", ByteArray.stringToUTF8(reports.csv));
+   return { folder, stats, catalogStatus: catalog.status, asiair };
+}
+
+function filesIn(directory, mask, directories) {
+   if (!directory || !File.directoryExists(directory))
+      return [];
+   const finder = new FileFind;
+   const paths = [];
+   try {
+      if (finder.begin(directory.replace(/\/$/, "") + "/" + mask))
+         do {
+            if (finder.name === "." || finder.name === ".." ||
+                (directories ? !finder.isDirectory || finder.isRedirectionPoint : !finder.isFile))
+               continue;
+            paths.push(File.fullPath(directory + "/" + finder.name));
+         } while (finder.next());
+   } finally {
+      finder.end();
+   }
+   return paths;
+}
+
+function uniquePaths(paths) {
+   const seen = new Set();
+   return paths.filter(path => {
+      const key = pathKey(path);
+      if (seen.has(key))
+         return false;
+      seen.add(key);
+      return true;
+   });
+}
+
+function parentDirectories(directory, levels) {
+   const paths = [];
+   while (directory && levels-- > 0) {
+      paths.push(directory);
+      const parent = File.extractDirectory(directory.replace(/\/$/, ""));
+      if (!parent || parent === directory || /^[a-z]:$/i.test(parent) || parent === "/")
+         break;
+      directory = parent;
+   }
+   return paths;
+}
+
+function wbppRoots(directory, allChildren) {
+   if (!directory || pathKey(directory) === pathKey(File.homeDirectory))
+      return [];
+   const conventional = path => File.directoryExists(path + "/master") || File.directoryExists(path + "/logs");
+   if (conventional(directory))
+      return [directory];
+   const nested = filesIn(directory, "*", true).filter(path =>
+      (allChildren || /wbpp|weighted.?batch|preprocess/i.test(basename(path))) && conventional(path));
+   if (nested.length)
+      return nested;
+   return filesIn(directory, "*.xisf", false).some(masterName) ? [directory] : [];
+}
+
+function targetKey(value) {
+   return textValue(value).normalize("NFKC").toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+function masterName(path) {
+   return /^master[_. -]*light\b|^master[_. -]*light[_-]/i.test(basename(path));
+}
+
+function compatibleMasters(candidates, target) {
+   if (!target)
+      return new Set(candidates.map(entry => entry.target).filter(Boolean)).size <= 1 ? candidates : [];
+   const matching = candidates.filter(entry => entry.target === target);
+   if (matching.length)
+      return matching;
+   return candidates.some(entry => entry.target) ? [] : candidates;
+}
+
+function chooseMasterVariants(entries) {
+   const groups = new Map();
+   for (const entry of entries) {
+      const stem = basename(entry.path).toLowerCase().replace(/\.xisf$/, "");
+      const key = pathKey(File.extractDirectory(entry.path)) + "/" +
+         stem.replace(/_autocrop(?=_|$)/g, "").replace(/_drizzle(?:[_-][\d.]+x?)?(?=_|$)/g, "");
+      if (!groups.has(key))
+         groups.set(key, []);
+      groups.get(key).push(entry);
+   }
+   return [...groups.values()].flatMap(group => {
+      const open = group.filter(entry => !ImageWindow.windowByFilePath(entry.path).isNull);
+      const candidates = open.length ? open : group;
+      const regular = candidates.filter(entry => !/_drizzle/i.test(basename(entry.path)));
+      const variants = regular.length ? regular : candidates;
+      return [variants.find(entry => !/_autocrop/i.test(basename(entry.path))) || variants[0]];
+   });
+}
+
+function matchingLogs(root, anchors) {
+   const groups = new Map();
+   const directory = File.directoryExists(root + "/logs") ? root + "/logs" : root;
+   for (const path of filesIn(directory, "*", false)) {
+      const name = basename(path);
+      const stamp = name.replace(/(?:\.log|_SmartReport\.txt|_ProcessContainer\.xpsm)$/i, "");
+      if (stamp === name || !/^\d{4}[-_]?(?:0[1-9]|1[0-2])[-_]?(?:0[1-9]|[12]\d|3[01])/.test(stamp))
+         continue;
+      if (!groups.has(stamp))
+         groups.set(stamp, []);
+      groups.get(stamp).push(path);
+   }
+   const runs = [...groups.values()];
+   if (runs.length <= 1)
+      return runs.flat().sort();
+   const anchorTimes = anchors.filter(path => path && File.exists(path))
+      .map(path => new FileInfo(path).lastModified.getTime());
+   const nearby = runs.filter(run => {
+      const times = run.map(path => new FileInfo(path).lastModified.getTime());
+      return anchorTimes.some(time => Math.abs(time - Math.max(...times)) <= 10 * 60 * 1000);
+   });
+   return nearby.length === 1 ? nearby[0].sort() : [];
+}
+
+function detectProject(view, folder, requestedMasters, targetText) {
+   const image = inspectView(view, false);
+   const target = targetKey(catalogName(targetText) || catalogName(image.m.object) || openMasterSubject(view));
+   const imageDirectory = image.file ? File.extractDirectory(image.file) : "";
+   const referencedDirectories = uniquePaths((image.integration ? image.integration.paths : [])
+      .slice(0, 20).map(path => File.extractDirectory(path)).filter(Boolean));
+   const search = folder ? [folder] : uniquePaths([
+      imageDirectory, ...referencedDirectories.flatMap(dir => parentDirectories(dir, 4)),
+      ...parentDirectories(imageDirectory, 3), File.currentWorkingDirectory
+   ].filter(Boolean));
+   let masters = requestedMasters || [];
+   let roots = [];
+   for (const directory of search) {
+      const found = wbppRoots(directory, folder === directory || imageDirectory === directory);
+      if (found.length) {
+         roots = found;
+         break;
+      }
+   }
+
+   if (requestedMasters === null && !image.integration) {
+      const open = ImageWindow.windows.filter(window =>
+         window.mainView.id !== view.id && /\.xisf$/i.test(window.filePath) && File.exists(window.filePath))
+         .flatMap(window => {
+            const m = viewMetadata(window.mainView);
+            return masterName(window.filePath) || /^master[\s_-]*light/i.test(m.type) ||
+               (m.type.toLowerCase().indexOf("master") < 0 && target && targetKey(m.object) === target &&
+                inspectView(window.mainView, false).integration)
+               ? [{ path: window.filePath, target: targetKey(m.object) }] : [];
+         });
+      const searchKeys = new Set(search.map(pathKey));
+      const nearbyOpen = open.filter(entry =>
+         (target && entry.target === target) || searchKeys.has(pathKey(File.extractDirectory(entry.path))) ||
+         roots.some(root => pathKey(entry.path).startsWith(pathKey(root) + "/")));
+      const diskGroups = roots.map(root => {
+         const directories = [root, root + "/master", ...filesIn(root + "/master", "*", true)];
+         return uniquePaths(directories.flatMap(directory => filesIn(directory, "*.xisf", false)
+            .filter(masterName))).flatMap(path => {
+               try {
+                  return [{ path, target: targetKey(readFrame(path, true).object) }];
+               } catch (_) {
+                  return [];
+               }
+            });
+      }).map(group => compatibleMasters(group, target)).filter(group => group.length);
+      const exactGroups = target ? diskGroups.filter(group => group.some(entry => entry.target === target)) : [];
+      const plausible = exactGroups.length ? exactGroups : diskGroups;
+      const available = plausible.length === 1 ? plausible[0] : compatibleMasters(nearbyOpen, target);
+      masters = chooseMasterVariants(available).map(entry => entry.path);
+   }
+
+   const records = [];
+   for (const path of masters) {
+      try {
+         records.push(inspectMaster(path, false));
+      } catch (_) {
+         // The export reports a manually selected master that cannot be read.
+      }
+   }
+   const selectedRoots = uniquePaths(masters.flatMap(path =>
+      parentDirectories(File.extractDirectory(path), 3).filter(dir => File.directoryExists(dir + "/logs")).slice(0, 1)));
+   const logRoots = selectedRoots.length ? selectedRoots : roots;
+   const logs = logRoots.length === 1 ? matchingLogs(logRoots[0], masters.length ? masters : [image.file]) : [];
+   const integration = collectIntegrationInputs(image, records);
+   const lights = uniquePaths(integration.paths);
+   const sampled = new Map();
+   if (!catalogName(image.m.object) && !objectNames(records.map(record => record.m)).length)
+      for (const path of lights.slice(0, 8))
+         try { sampled.set(path, { m: readFrame(path) }); } catch (_) {}
+   const objectName = findObject(image, records, sampled, "", openMasterSubject(view));
+   return { masters, logs, lights, objectName, notes: integration.notes };
+}
+
+function showMessage(message, icon) {
+   new MessageBox(message, title, icon, StdButton_Ok).execute();
+}
+
+function selectFiles(caption, filters) {
+   const dialog = new OpenFileDialog;
+   dialog.caption = caption;
+   dialog.filters = filters;
+   dialog.multipleSelections = true;
+   return dialog.execute() ? dialog.filePaths : null;
+}
+
+function formRow(dialog, labelText, control) {
+   const label = new Label(dialog);
+   label.text = labelText;
+   label.setMinWidth(dialog.logicalPixelsToPhysical(155));
+   const sizer = new HorizontalSizer;
+   sizer.spacing = 8;
+   sizer.add(label);
+   sizer.add(control, 100);
+   return sizer;
+}
+
+class PostFieldsDialog extends Dialog {
+   constructor(title, details, fields, paragraphs, catalogTarget = null) {
+      super();
+      this.windowTitle = title;
+      this.fields = {};
+      this.sizer = new VerticalSizer;
+      this.sizer.margin = 12;
+      this.sizer.spacing = 8;
+
+      for (const [key, label, tip] of fields) {
+         const field = new Edit(this);
+         field.text = details[key] || "";
+         field.toolTip = tip;
+         this.fields[key] = field;
+         this.sizer.add(formRow(this, label, field));
+      }
+
+      for (const [key, label] of paragraphs) {
+         const caption = new Label(this);
+         caption.text = label;
+         this.sizer.add(caption);
+         const field = new TextBox(this);
+         field.text = details[key] || "";
+         field.setMinHeight(this.logicalPixelsToPhysical(75));
+         this.fields[key] = field;
+         this.sizer.add(field, 100);
+      }
+
+      if (catalogTarget !== null && catalogTarget !== undefined) {
+         const catalogName = new Edit(this);
+         catalogName.text = catalogTarget;
+         catalogName.toolTip = "Puoi sostituire il titolo del post con un identificatore di catalogo preciso.";
+         const catalog = new PushButton(this);
+         catalog.text = "Cerca in SIMBAD e NED";
+         const status = new Label(this);
+         this.catalogStatus = status;
+         catalog.onClick = () => {
+            catalog.enabled = false;
+            try {
+               const result = lookupObject(catalogName.text);
+               let filled = 0;
+               for (const [key, value] of Object.entries(result.details)) {
+                  const field = this.fields[key];
+                  if (key !== "sources" && field && value && !field.text.trim()) {
+                     field.text = value;
+                     ++filled;
+                  }
+               }
+               const provenance = result.details.sources;
+               const existing = this.fields.sources.text.trim();
+               if (provenance && (filled || !existing) && !existing.includes(provenance))
+                  this.fields.sources.text = existing ? existing + " · " + provenance : provenance;
+               status.text = [result.mainId, result.catalogType, filled + " campi compilati"]
+                  .filter(Boolean).join(" · ");
+            } catch (error) {
+               showMessage(String(error), StdIcon_Warning);
+            } finally {
+               catalog.enabled = true;
+            }
+         };
+         const browser = new PushButton(this);
+         browser.text = "Apri scheda SIMBAD…";
+         browser.onClick = () => Dialog.openBrowser(simbadPage(catalogName.text), "SIMBAD");
+         const buttons = new HorizontalSizer;
+         buttons.spacing = 8;
+         buttons.add(catalog);
+         buttons.add(browser);
+         buttons.addStretch();
+         this.sizer.add(formRow(this, "Nome di catalogo", catalogName));
+         this.sizer.add(buttons);
+         this.sizer.add(status);
+      }
+
+      const apply = new PushButton(this);
+      apply.text = "Salva dettagli";
+      apply.defaultButton = true;
+      apply.onClick = () => this.ok();
+      const cancel = new PushButton(this);
+      cancel.text = "Annulla";
+      cancel.onClick = () => this.cancel();
+      const buttons = new HorizontalSizer;
+      buttons.spacing = 8;
+      buttons.addStretch();
+      buttons.add(apply);
+      buttons.add(cancel);
+      this.sizer.add(buttons);
+      this.adjustToContents();
+      this.setMinWidth(this.logicalPixelsToPhysical(560));
+   }
+
+   values() {
+      const details = {};
+      for (const [key, field] of Object.entries(this.fields))
+         details[key] = field.text.trim();
+      return details;
+   }
+}
+
+class ExportDialog extends Dialog {
+   constructor() {
+      super();
+      this.windowTitle = title;
+      this.masters = [];
+      this.manual = [];
+      this.logs = [];
+      const drafts = new Map();
+      let draft;
+      this.folder = "";
+      this.asiairFolder = "";
+      this.manualFields = new Set();
+
+      const views = new ViewList(this);
+      views.getMainViews();
+      if (!ImageWindow.activeWindow.isNull)
+         views.currentView = ImageWindow.activeWindow.mainView;
+      const subject = new Edit(this);
+      subject.toolTip = "Precompilato dai metadati dell’immagine selezionata. Puoi correggerlo.";
+      const filterIds = new Edit(this);
+      filterIds.toolTip = "Facoltativo. Scrivi i nomi degli header seguiti dagli ID AstroBin, per esempio Ha=123, OIII=456.";
+
+      const currentOptions = () => ({
+         masters: this.masters, manual: this.manual, logs: this.logs, subject: line(subject.text) !== draft.autoSubject ? subject.text : "",
+         details: draft.details, acquisition: draft.acquisition, asiairFolder: this.asiairFolder,
+         asiairOffset: asiairOffset.text, workingFolder: this.folder
+      });
+
+      const objectStatus = new Label(this);
+      const catalogTimer = new Timer;
+      catalogTimer.interval = 0.25;
+      catalogTimer.singleShot = true;
+      catalogTimer.onTimeout = () => {
+         const selected = draft;
+         const name = catalogName(subject.text);
+         if (!selected || !name)
+            return;
+         objectStatus.text = "Ricerca cataloghi · " + name;
+         const result = objectDetailsFor(name, selected.details);
+         if (draft === selected && catalogName(subject.text) === name)
+            objectStatus.text = result.status;
+      };
+      const scheduleCatalog = () => {
+         catalogTimer.stop();
+         const name = catalogName(subject.text);
+         objectStatus.text = name ? "Oggetto rilevato · " + name : "Oggetto non identificato dai metadati disponibili.";
+         if (name)
+            catalogTimer.start();
+      };
+      subject.onEditCompleted = () => scheduleCatalog();
+
+      const objectButton = new PushButton(this);
+      objectButton.text = "Dettagli dell’oggetto…";
+      objectButton.onClick = () => {
+         catalogTimer.stop();
+         const name = catalogName(subject.text);
+         const automatic = objectDetailsFor(name, draft.details);
+         const dialog = new PostFieldsDialog("Dettagli dell’oggetto", automatic.details, objectFields,
+            [["notes", "Introduzione narrativa in inglese (puoi usare più paragrafi)"]], name);
+         dialog.catalogStatus.text = automatic.status;
+         if (!draft.details.notes && describeObject(name, automatic.details)) {
+            const generatedDescription = new TextBox(dialog);
+            generatedDescription.text = describeObject(name, automatic.details).replace(/^\*\*([^*]+)\*\*/, "$1");
+            generatedDescription.readOnly = true;
+            generatedDescription.setMinHeight(dialog.logicalPixelsToPhysical(100));
+            dialog.sizer.insert(0, generatedDescription);
+            dialog.adjustToContents();
+         }
+         objectStatus.text = automatic.status;
+         if (dialog.execute()) {
+            const values = dialog.values();
+            draft.details = Object.fromEntries(Object.entries(values).filter(([key, value]) =>
+               value && (draft.details[key] || value !== automatic.details[key])));
+         }
+      };
+
+      const acquisitionButton = new PushButton(this);
+      acquisitionButton.text = "Ripresa e guida…";
+      acquisitionButton.onClick = () => {
+         let automatic = {};
+         try {
+            automatic = prepareReport(views.currentView, currentOptions()).acquisition;
+         } catch (error) {
+            showMessage(String(error), StdIcon_Warning);
+         }
+         const dialog = new PostFieldsDialog("Ripresa e guida", { ...automatic, ...draft.acquisition }, acquisitionFields,
+            [["captureNotes", "Note sulla sessione in inglese"],
+             ["guidingNotes", "Note sulla guida in inglese"]]);
+         if (dialog.execute())
+            draft.acquisition = Object.fromEntries(Object.entries(dialog.values()).filter(([key, value]) =>
+               value && (draft.acquisition[key] || value !== automatic[key])));
+      };
+      const postButtons = new HorizontalSizer;
+      postButtons.spacing = 8;
+      postButtons.add(objectButton);
+      postButtons.add(acquisitionButton);
+      postButtons.addStretch();
+
+      const asiairButton = new PushButton(this);
+      asiairButton.text = "Cartella log ASIAIR…";
+      const asiairOffset = new Edit(this);
+      asiairOffset.toolTip = "Vuoto usa il fuso locale del PC alle date osservate. Se diverso, indica +01:00, +02:00 o Z.";
+      asiairButton.onClick = () => {
+         const directory = new GetDirectoryDialog;
+         directory.caption = "Scegli la cartella dei log Autorun, Plan e PHD2";
+         directory.initialPath = this.asiairFolder || this.folder || File.currentWorkingDirectory;
+         if (directory.execute()) {
+            this.asiairFolder = directory.directoryPath;
+            asiairButton.text = "Log ASIAIR · " + basename(this.asiairFolder);
+            asiairButton.toolTip = this.asiairFolder;
+         }
+      };
+      const status = new Label(this);
+      const folderButton = new PushButton(this);
+      folderButton.text = "Cartella di lavoro…";
+      folderButton.onClick = () => {
+         const directory = new GetDirectoryDialog;
+         directory.caption = "Scegli la cartella del progetto o l’output WBPP";
+         directory.initialPath = this.folder || File.currentWorkingDirectory;
+         if (directory.execute()) {
+            this.folder = directory.directoryPath;
+            folderButton.toolTip = this.folder;
+            refresh();
+         }
+      };
+      const refreshButton = new PushButton(this);
+      refreshButton.text = "Rileva di nuovo";
+      refreshButton.onClick = () => refresh();
+      const discoveryRow = new HorizontalSizer;
+      discoveryRow.spacing = 8;
+      discoveryRow.add(folderButton);
+      discoveryRow.add(refreshButton);
+      discoveryRow.addStretch();
+
+      const selectors = {};
+      const picker = (labelText, prop, caption, filters) => {
+         const sizer = new HorizontalSizer;
+         sizer.spacing = 8;
+         const button = new PushButton(this);
+         button.text = labelText;
+         const count = new Label(this);
+         const clear = new PushButton(this);
+         clear.text = "Svuota";
+         const auto = new PushButton(this);
+         auto.text = "Auto";
+         selectors[prop] = paths => {
+            const edited = this.manualFields.has(prop);
+            count.text = paths.length + " file" + (paths.length ? edited ? " (manuale)" : " (rilevati)" : "");
+            count.toolTip = paths.slice(0, 15).map(basename).join("\n") +
+               (paths.length > 15 ? "\n… e altri " + (paths.length - 15) : "");
+            clear.enabled = paths.length > 0;
+            auto.enabled = edited;
+         };
+         const setFiles = paths => {
+            this[prop] = paths;
+            this.manualFields.add(prop);
+            selectors[prop](paths);
+            if (prop === "masters")
+               refresh();
+         };
+         button.onClick = () => {
+            const paths = selectFiles(caption, filters);
+            if (paths)
+               setFiles(paths);
+         };
+         clear.onClick = () => setFiles([]);
+         auto.onClick = () => {
+            this.manualFields.delete(prop);
+            this[prop] = [];
+            refresh();
+         };
+         sizer.add(button);
+         sizer.add(count, 100);
+         sizer.add(clear);
+         sizer.add(auto);
+         return sizer;
+      };
+
+      const refresh = () => {
+         const view = views.currentView;
+         let detected = { masters: [], logs: [], lights: [], objectName: "" };
+         try {
+            if (!view.isNull)
+               detected = detectProject(view, this.folder,
+                  this.manualFields.has("masters") ? this.masters : null, subject.text);
+            if (draft && line(subject.text) === draft.autoSubject && detected.objectName !== draft.autoSubject) {
+               draft.autoSubject = detected.objectName;
+               subject.text = draft.autoSubject;
+            }
+            status.toolTip = detected.notes ? detected.notes.join("\n") : "";
+            if (!this.asiairFolder && !view.isNull) {
+               const inputPaths = this.manualFields.has("manual") ? this.manual : detected.lights;
+               const frames = new Map(inputPaths.map(path => [path, null]));
+               const nearby = asiairSources("", asiairLocations({ file: view.window.filePath }, { frames }, this.folder));
+               asiairButton.text = nearby.length ? "Log ASIAIR · " + nearby.length + " rilevati" : "Cartella log ASIAIR…";
+               asiairButton.toolTip = nearby.slice(0, 8).map(basename).join("\n");
+            }
+            status.text = view.isNull ? "Seleziona l’immagine finale." :
+               this.folder ? "Ricerca in " + basename(this.folder) :
+               "Ricerca dalle immagini aperte e dalla cartella di lavoro.";
+         } catch (error) {
+            status.text = "Ricerca incompleta. Puoi selezionare i file a mano.";
+            status.toolTip = String(error);
+         }
+         if (!this.manualFields.has("masters"))
+            this.masters = detected.masters;
+         if (!this.manualFields.has("logs"))
+            this.logs = detected.logs;
+         selectors.masters(this.masters);
+         selectors.logs(this.logs);
+         selectors.manual(this.manualFields.has("manual") ? this.manual : detected.lights);
+         if (draft)
+            scheduleCatalog();
+      };
+      const viewSelected = view => {
+         this.manualFields.clear();
+         this.manual = [];
+         catalogTimer.stop();
+         subject.text = view.isNull ? "" : catalogName(viewMetadata(view).object) || openMasterSubject(view);
+         objectButton.enabled = acquisitionButton.enabled = !view.isNull;
+         if (!view.isNull && !drafts.has(view.id))
+            drafts.set(view.id, { details: {}, acquisition: {}, autoSubject: "" });
+         draft = view.isNull ? null : drafts.get(view.id);
+         if (draft)
+            draft.autoSubject = line(subject.text);
+         else
+            objectStatus.text = "";
+         refresh();
+      };
+
+      const exportButton = new PushButton(this);
+      exportButton.text = "Esporta";
+      exportButton.defaultButton = true;
+      exportButton.onClick = () => {
+         const view = views.currentView;
+         if (view.isNull) {
+            showMessage("Seleziona l'immagine finale.", StdIcon_Warning);
+            return;
+         }
+         try {
+            const ids = readFilterIds(filterIds.text);
+            const directory = new GetDirectoryDialog;
+            directory.caption = "Scegli dove salvare il report AstroBin";
+            if (!directory.execute())
+               return;
+            exportButton.enabled = false;
+            catalogTimer.stop();
+            const result = exportReport(view, { ...currentOptions(), filterIds: ids }, directory.directoryPath);
+            const summary = ["Report salvato in", result.folder, "",
+               "Light esportati nel CSV: " + result.stats.count,
+               "Light esclusi: " + result.stats.failures.length,
+               "Catalogo: " + result.catalogStatus];
+            if (result.asiair)
+               summary.push("Log ASIAIR/PHD2 letti: " + result.asiair.sources.length,
+                            "Light abbinati ai log di ripresa: " + result.asiair.matches.length,
+                            "Light con campioni di guida: " + result.asiair.coveredLights);
+            showMessage(summary.join("\n"), StdIcon_Information);
+            this.ok();
+         } catch (error) {
+            showMessage(String(error), StdIcon_Error);
+         } finally {
+            exportButton.enabled = true;
+         }
+      };
+      const cancel = new PushButton(this);
+      cancel.text = "Annulla";
+      cancel.onClick = () => {
+         catalogTimer.stop();
+         this.cancel();
+      };
+      const actions = new HorizontalSizer;
+      actions.spacing = 8;
+      actions.addStretch();
+      actions.add(exportButton);
+      actions.add(cancel);
+
+      this.sizer = new VerticalSizer;
+      this.sizer.margin = 12;
+      this.sizer.spacing = 8;
+      this.sizer.add(formRow(this, "Immagine finale", views));
+      this.sizer.add(formRow(this, "Oggetto (facoltativo)", subject));
+      this.sizer.add(objectStatus);
+      this.sizer.add(postButtons);
+      this.sizer.add(discoveryRow);
+      this.sizer.add(status);
+      this.sizer.add(picker("Scegli master XISF…", "masters", "Master light usati nell'elaborazione",
+                            [["Master XISF", ".xisf"]]));
+      this.sizer.add(picker("Scegli light usati…", "manual", "Solo i light effettivamente usati", imageFilters));
+      this.sizer.add(picker("Allega log WBPP…", "logs", "Log o ProcessContainer WBPP da includere nel dettaglio locale",
+                            [["Log e ProcessContainer", ".log", ".txt", ".xpsm"]]));
+      this.sizer.add(formRow(this, "", asiairButton));
+      this.sizer.add(formRow(this, "Fuso dei log ASIAIR", asiairOffset));
+      this.sizer.add(formRow(this, "ID filtri AstroBin", filterIds));
+      this.sizer.add(actions);
+      this.adjustToContents();
+      this.setMinWidth(this.logicalPixelsToPhysical(630));
+      views.onViewSelected = viewSelected;
+      viewSelected(views.currentView);
+   }
+}
+
+new ExportDialog().execute();
+})();
