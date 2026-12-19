@@ -9,6 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parent
 SCRIPT = Path("src/scripts/AstroBinExport/AstroBinExport.js")
+ICON = SCRIPT.with_suffix(".svg")
 UPDATES = ROOT / "updates"
 
 
@@ -33,6 +34,10 @@ def main() -> None:
     member.external_attr = 0o644 << 16
     with ZipFile(package, "w") as archive:
         archive.writestr(member, source, compress_type=ZIP_DEFLATED, compresslevel=9)
+        icon = ZipInfo(ICON.as_posix(), date_time=(2020, 1, 1, 0, 0, 0))
+        icon.compress_type = ZIP_DEFLATED
+        icon.external_attr = 0o644 << 16
+        archive.writestr(icon, (ROOT / ICON).read_bytes(), compress_type=ZIP_DEFLATED, compresslevel=9)
 
     xri = ET.Element("xri", {"version": "1.0"})
     platform = ET.SubElement(xri, "platform", {"os": "all", "arch": "noarch", "version": "1.9.6:1.9.6"})
