@@ -14,7 +14,7 @@ Requires PixInsight 1.9.6 with the V8 JavaScript runtime. Tested on Windows; the
 3. Run Resources → Updates → Check for Updates, select AstroBin Export, and apply the update.
 4. Restart PixInsight, then open Script → Utilities → AstroBin Export.
 
-Version 1.2.4 is an unsigned release. PixInsight may ask you to confirm installation or execution under its unsigned repository and script settings.
+Version 1.2.5 is an unsigned release. PixInsight may ask you to confirm installation or execution under its unsigned repository and script settings.
 
 For manual installation, add the directory containing `AstroBinExport.js` through Script → Feature Scripts.
 
@@ -27,6 +27,12 @@ The working folder is derived from the active image file path, including its Win
 The script tries to retrieve the enabled light frames from the integration history of the relevant master. You can also select the exact light files manually. For Drizzle or missing integration history, select the lights used by the final integration.
 
 Select the ASIAIR log folder if the logs are outside the working folders. Autorun/Plan and PHD2 logs are matched to the selected light exposures. The time zone field accepts an offset such as `+01:00` or `Z`. The output reports the number of matches and computes guiding RMS for usable guide samples overlapping the selected exposures. Results depend on available metadata and log coverage.
+
+### Preferences and instance controls
+
+The bottom toolbar uses the standard PixInsight process-interface icons. The wrench opens preferences for the meteoblue key, filter-ID mappings and time-zone offsets. Explicitly save the preferences to restore them in future sessions. On Windows the key is encrypted with DPAPI for the current Windows user; clearing the key field and saving removes the saved credential. On other platforms, provide the key through `METEOBLUE_API_KEY` or the current dialog. The key is never part of a process instance or public report.
+
+Drag the triangle onto another image or the workspace to create/use a script instance with reusable filter and time-zone settings. The square applies the exporter to the selected view and asks for the output directory. Reset clears the current image-specific selections and restores the saved preferences, while re-detecting the current image's acquisition inputs.
 
 ### Acquisition sessions
 

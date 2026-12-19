@@ -2,14 +2,14 @@
 #feature-id Utilities > AstroBin Export
 #feature-icon AstroBinExport.svg
 #feature-info Esporta la scheda AstroBin, le acquisizioni CSV e i dati di ripresa e guida.
-#define VERSION "1.2.4"
+#define VERSION "1.2.5"
 #include <pjsr/StdButton.jsh>
 #include <pjsr/StdIcon.jsh>
 
 (function () {
 "use strict";
 
-const title = "AstroBin Export 1.2.4";
+const title = "AstroBin Export 1.2.5";
 const imageFilters = [["Light FITS e XISF", ".fit", ".fits", ".fts", ".xisf"]];
 const fields = {
    object: [["Observation:Object:Name"], ["OBJECT"]],
@@ -2158,6 +2158,131 @@ class PostFieldsDialog extends Dialog {
    }
 }
 
+const preferencesKey = "AstroBinExport/preferences-v1";
+const reusablePreferenceFields = ["filterIds", "asiairOffset", "sessionOffset"];
+
+function protectWeatherKey(value, encrypt) {
+   if (CoreApplication.platform !== "Windows") throw new Error("Il salvataggio protetto della chiave è disponibile su Windows.");
+   // PowerShell uses the current Windows user's DPAPI. The key is passed only through stdin.
+   const prefix = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::InputEncoding=[Text.Encoding]::UTF8; [Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Security; $value=[Console]::In.ReadToEnd(); ";
+   const command = prefix + (encrypt ?
+      "$bytes=[Text.Encoding]::UTF8.GetBytes($value); [Console]::Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($bytes,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)))" :
+      "$bytes=[Convert]::FromBase64String($value); [Console]::Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Unprotect($bytes,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)))");
+   // Encode only the fixed command, not the credential, to avoid Windows argument quoting issues.
+   const encoded = new ByteArray(command.length * 2);
+   for (let i = 0; i < command.length; ++i) {
+      encoded[2 * i] = command.charCodeAt(i) & 255;
+      encoded[2 * i + 1] = command.charCodeAt(i) >>> 8;
+   }
+   const process = new ExternalProcess;
+   process.start("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded.toBase64()]);
+   if (!process.waitForStarted(5000)) throw new Error("Impossibile avviare il salvataggio protetto della chiave.");
+   process.stdin = value;
+   process.closeStandardInput();
+   if (!process.waitForFinished(10000) || process.exitCode !== 0)
+      throw new Error("Impossibile leggere o salvare la chiave meteoblue protetta.");
+   const output = textValue(process.stdout.utf8ToString());
+   if (!output || output.length % 4 !== 0 || !/^[A-Za-z0-9+\/]+={0,2}$/.test(output))
+      throw new Error("Risposta del sistema di protezione non valida.");
+   return encrypt ? output : ByteArray.fromBase64(output).utf8ToString();
+}
+
+function loadPreferences(key = preferencesKey) {
+   const result = { filterIds: "", asiairOffset: "", sessionOffset: "",
+      weatherKey: textValue(System.getEnvironmentVariable("METEOBLUE_API_KEY")) };
+   try {
+      const raw = Settings.read(key, DataType.String);
+      if (!raw) return result;
+      const saved = JSON.parse(raw);
+      for (const field of reusablePreferenceFields) result[field] = line(saved[field]);
+      if (saved.protectedWeatherKey && CoreApplication.platform === "Windows")
+         result.weatherKey = protectWeatherKey(saved.protectedWeatherKey, false);
+   } catch (_) {
+      console.warningln("AstroBin Export · Preferenze o chiave protetta non leggibili.");
+   }
+   return result;
+}
+
+function savePreferences(values, key = preferencesKey) {
+   const saved = {};
+   readFilterIds(values.filterIds);
+   asioffset(values.asiairOffset);
+   asioffset(values.sessionOffset);
+   for (const field of reusablePreferenceFields) saved[field] = line(values[field]);
+   const weatherKey = line(values.weatherKey);
+   if (weatherKey && CoreApplication.platform === "Windows")
+      saved.protectedWeatherKey = protectWeatherKey(weatherKey, true);
+   Settings.write(key, DataType.String, JSON.stringify(saved));
+   return { ...values, ...Object.fromEntries(reusablePreferenceFields.map(field => [field, saved[field]])), weatherKey };
+}
+
+function instancePreferences(defaults) {
+   const values = { ...defaults };
+   for (const field of reusablePreferenceFields)
+      if (Parameters.has(field)) values[field] = textValue(Parameters.getString(field));
+   return values;
+}
+
+function setInstancePreferences(values) {
+   Parameters.clear();
+   for (const field of reusablePreferenceFields) Parameters.set(field, line(values[field]));
+}
+
+class PreferencesDialog extends Dialog {
+   constructor(values) {
+      super();
+      this.windowTitle = "Preferenze · " + title;
+      this.saved = null;
+      const key = new Edit(this);
+      key.passwordMode = true;
+      key.text = values.weatherKey;
+      const filters = new Edit(this);
+      filters.text = values.filterIds;
+      filters.toolTip = "Nome=ID AstroBin; separa i filtri con virgole.";
+      const asiair = new Edit(this);
+      asiair.text = values.asiairOffset;
+      const session = new Edit(this);
+      session.text = values.sessionOffset;
+      const note = new Label(this);
+      note.wordWrapping = true;
+      note.text = CoreApplication.platform === "Windows" ?
+         "La chiave viene protetta con il profilo Windows corrente. Svuota il campo e salva per eliminare la chiave memorizzata." :
+         "I parametri vengono salvati localmente. Su questo sistema usa METEOBLUE_API_KEY per conservare la chiave tra le sessioni.";
+      const status = new Label(this);
+      status.wordWrapping = true;
+      const save = new PushButton(this);
+      save.text = "Salva preferenze";
+      save.defaultButton = true;
+      save.onClick = () => {
+         try {
+            this.saved = savePreferences({ weatherKey: key.text, filterIds: filters.text,
+               asiairOffset: asiair.text, sessionOffset: session.text });
+            this.ok();
+         } catch (error) { status.text = String(error); }
+      };
+      const cancel = new PushButton(this);
+      cancel.text = "Annulla";
+      cancel.onClick = () => this.cancel();
+      const buttons = new HorizontalSizer;
+      buttons.spacing = 8;
+      buttons.addStretch();
+      buttons.add(save);
+      buttons.add(cancel);
+      this.sizer = new VerticalSizer;
+      this.sizer.margin = 12;
+      this.sizer.spacing = 8;
+      this.sizer.add(formRow(this, "Chiave meteoblue API", key));
+      this.sizer.add(formRow(this, "ID filtri AstroBin", filters));
+      this.sizer.add(formRow(this, "Fuso dei log ASIAIR", asiair));
+      this.sizer.add(formRow(this, "Fuso delle sessioni", session));
+      this.sizer.add(note);
+      this.sizer.add(status);
+      this.sizer.add(buttons);
+      this.adjustToContents();
+      this.setMinWidth(this.logicalPixelsToPhysical(550));
+   }
+}
+
 function initialTargetView() {
    if (Parameters.isViewTarget && Parameters.targetView && !Parameters.targetView.isNull)
       return Parameters.targetView.window.mainView;
@@ -2173,6 +2298,8 @@ class ExportDialog extends Dialog {
    constructor(initialView = initialTargetView()) {
       super();
       this.windowTitle = title;
+      let savedPreferences = loadPreferences();
+      const initialPreferences = instancePreferences(savedPreferences);
       this.masters = [];
       this.openRecords = [];
       this.manual = [];
@@ -2192,6 +2319,7 @@ class ExportDialog extends Dialog {
       const subject = new Edit(this);
       subject.toolTip = "Identificazione dal campo astrometrico OpenNGC, poi dai metadati. Verifica e correggi il soggetto se necessario.";
       const filterIds = new Edit(this);
+      filterIds.text = initialPreferences.filterIds;
       filterIds.toolTip = "Facoltativo. Scrivi i nomi degli header seguiti dagli ID AstroBin, per esempio Ha=123, OIII=456.";
 
       const currentOptions = () => ({
@@ -2277,6 +2405,7 @@ class ExportDialog extends Dialog {
       const asiairButton = new PushButton(this);
       asiairButton.text = "Cartella log ASIAIR…";
       const asiairOffset = new Edit(this);
+      asiairOffset.text = initialPreferences.asiairOffset;
       asiairOffset.toolTip = "Vuoto usa il fuso locale del PC alle date osservate. Se diverso, indica +01:00, +02:00 o Z.";
       asiairButton.onClick = () => {
          const directory = new GetDirectoryDialog;
@@ -2289,11 +2418,12 @@ class ExportDialog extends Dialog {
          }
       };
       const sessionOffset = new Edit(this);
+      sessionOffset.text = initialPreferences.sessionOffset;
       sessionOffset.toolTip = "Fuso del luogo di ripresa. Vuoto usa il fuso locale del PC; per altri luoghi indica +01:00, +02:00 o Z. La notte va da mezzogiorno a mezzogiorno.";
       const weatherKey = new Edit(this);
       weatherKey.passwordMode = true;
-      weatherKey.text = textValue(System.getEnvironmentVariable("METEOBLUE_API_KEY"));
-      weatherKey.toolTip = "Chiave personale abilitata a meteoblue History API. Non viene salvata nei report. Vuoto: import CSV facoltativo.";
+      weatherKey.text = initialPreferences.weatherKey;
+      weatherKey.toolTip = "Chiave personale abilitata alla History API. Usa la chiave inglese per salvarla in modo protetto su Windows.";
       const weatherSite = new Edit(this);
       weatherSite.toolTip = "Latitudine, longitudine geografiche del luogo di ripresa (non RA/Dec). Vuoto: lette automaticamente da light, master o immagine.";
       const weatherFile = new Edit(this);
@@ -2494,7 +2624,7 @@ class ExportDialog extends Dialog {
       const exportButton = new PushButton(this);
       exportButton.text = "Esporta";
       exportButton.defaultButton = true;
-      exportButton.onClick = () => {
+      const applyExport = () => {
          const view = views.currentView;
          if (view.isNull) {
             showMessage("Seleziona l'immagine finale.", StdIcon_Warning);
@@ -2528,17 +2658,79 @@ class ExportDialog extends Dialog {
             exportButton.enabled = true;
          }
       };
+      exportButton.onClick = applyExport;
       const cancel = new PushButton(this);
       cancel.text = "Annulla";
       cancel.onClick = () => {
          catalogTimer.stop();
          this.cancel();
       };
+      const preferenceValues = () => ({ weatherKey: weatherKey.text, filterIds: filterIds.text,
+         asiairOffset: asiairOffset.text, sessionOffset: sessionOffset.text });
+      const usePreferences = values => {
+         weatherKey.text = values.weatherKey;
+         filterIds.text = values.filterIds;
+         asiairOffset.text = values.asiairOffset;
+         sessionOffset.text = values.sessionOffset;
+      };
+      const instance = new ToolButton(this);
+      instance.icon = this.scaledResource(":/process-interface/new-instance.png");
+      instance.setScaledFixedSize(24, 24);
+      instance.toolTip = "Nuova istanza: trascina il triangolo sulla vista o sul workspace. Le credenziali rimangono nelle preferenze locali.";
+      instance.onMousePress = () => {
+         try {
+            const values = preferenceValues();
+            readFilterIds(values.filterIds);
+            asioffset(values.asiairOffset);
+            asioffset(values.sessionOffset);
+            setInstancePreferences(values);
+            instance.hasFocus = true;
+            instance.pushed = false;
+            this.newInstance();
+         } catch (error) { showMessage(String(error), StdIcon_Warning); }
+      };
+      const apply = new ToolButton(this);
+      apply.icon = this.scaledResource(":/process-interface/apply.png");
+      apply.setScaledFixedSize(24, 24);
+      apply.toolTip = "Applica alla vista selezionata ed esporta il report";
+      apply.onClick = applyExport;
+      const preferences = new ToolButton(this);
+      preferences.icon = this.scaledResource(":/process-interface/edit-preferences.png");
+      preferences.setScaledFixedSize(24, 24);
+      preferences.toolTip = "Preferenze: salva chiave API, filtri e fusi orari";
+      preferences.onClick = () => {
+         const dialog = new PreferencesDialog(preferenceValues());
+         if (dialog.execute() && dialog.saved) {
+            savedPreferences = dialog.saved;
+            usePreferences(savedPreferences);
+            status.text = "Preferenze salvate.";
+         }
+      };
+      const reset = new ToolButton(this);
+      reset.icon = this.scaledResource(":/process-interface/reset.png");
+      reset.setScaledFixedSize(24, 24);
+      reset.toolTip = "Ripristina i dati della vista e ricarica le preferenze salvate";
+      reset.onClick = () => {
+         const view = views.currentView;
+         if (!view.isNull) drafts.delete(view.id);
+         weatherFile.text = "";
+         usePreferences(savedPreferences);
+         viewSelected(view);
+      };
+      this.instanceButton = instance;
+      this.applyButton = apply;
+      this.preferencesButton = preferences;
+      this.resetButton = reset;
+      this.preferenceValues = preferenceValues;
       const actions = new HorizontalSizer;
-      actions.spacing = 8;
+      actions.spacing = 6;
+      actions.add(instance);
+      actions.add(apply);
       actions.addStretch();
       actions.add(exportButton);
       actions.add(cancel);
+      actions.add(preferences);
+      actions.add(reset);
 
       this.sizer = new VerticalSizer;
       this.sizer.margin = 12;
