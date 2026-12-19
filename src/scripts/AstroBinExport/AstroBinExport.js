@@ -1,14 +1,14 @@
 #engine v8
 #feature-id Utilities > AstroBin Export
 #feature-info Esporta la scheda AstroBin, le acquisizioni CSV e i dati di ripresa e guida.
-#define VERSION "1.0.0"
+#define VERSION "1.1.0"
 #include <pjsr/StdButton.jsh>
 #include <pjsr/StdIcon.jsh>
 
 (function () {
 "use strict";
 
-const title = "AstroBin Export 1.0.0";
+const title = "AstroBin Export 1.1.0";
 const imageFilters = [["Light FITS e XISF", ".fit", ".fits", ".fts", ".xisf"]];
 const fields = {
    object: [["Observation:Object:Name"], ["OBJECT"]],
@@ -206,7 +206,7 @@ function readFilterIds(value) {
    return ids;
 }
 
-function summarize(frames, filterIds) {
+function summarize(frames, filterIds, sessionDates = null) {
    const groups = new Map();
    const failures = [];
    const stats = { duration: 0, count: 0, missingDates: 0, groups: [], failures };
@@ -222,7 +222,7 @@ function summarize(frames, filterIds) {
          failures.push(frame);
          continue;
       }
-      const date = validDate(m.date);
+      const date = sessionDates ? (sessionDates.get(frame.path) || "") : validDate(m.date);
       const filterName = line(m.filter);
       const filter = filterIds.get(filterName.toLowerCase()) || "";
       const iso = numeric(m.iso);
@@ -775,7 +775,7 @@ function describeObject(target, details) {
    return text;
 }
 
-function makePost(image, stats, target, details, acquisition, asiair) {
+function makePost(image, stats, target, details, acquisition, asiair, sessions = []) {
    const sections = [];
    const narrative = describeObject(target, details);
    if (narrative)
@@ -856,7 +856,9 @@ function makePost(image, stats, target, details, acquisition, asiair) {
       asiair.guideExposures.map(value => value + " s").join(", ") + " (PHD2 logged)" : ""));
    if (equipment.length)
       sections.push("**Equipment and acquisition**\n\n" + equipment.join("\n"));
-   if (asiair && (asiair.valid || asiair.dropped || asiair.dithers)) {
+   if (sessions.length)
+      sections.push("**Acquisition sessions**\n\n" + sessions.map(sessionDescription).join("\n\n"));
+   if (!sessions.length && asiair && (asiair.valid || asiair.dropped || asiair.dithers)) {
       const guide = [];
       if (asiair.valid)
          guide.push("PHD2 recorded **" + asiair.total.toFixed(2) + "″ total guiding RMS** (" +
@@ -1026,7 +1028,7 @@ function readGuideLog(content, offset, path) {
    return blocks;
 }
 
-function correlateAsiair(frames, sources, offset, target) {
+function parseAsiairLogs(sources, offset) {
    const captures = [];
    const guide = [];
    const dithers = new Set();
@@ -1040,6 +1042,11 @@ function correlateAsiair(frames, sources, offset, target) {
       }
    }
    captures.sort((a, b) => a.time - b.time);
+   return { captures, guide, dithers };
+}
+
+function correlateAsiair(frames, sources, offset, target, parsed = null) {
+   const { captures, guide, dithers } = parsed || parseAsiairLogs(sources, offset);
    const windows = [];
    const matches = [];
    const cover = new Set();
@@ -1203,19 +1210,158 @@ function asiairReport(folder, offset, inputs, target, locations = []) {
       }
    });
    let clock = offset ? "UTC " + offset : "Fuso locale del PC alle date osservate";
-   let correlation = correlateAsiair(inputs.frames, files, offset, target);
+   let parsed = parseAsiairLogs(files, offset);
+   let correlation = correlateAsiair(inputs.frames, files, offset, target, parsed);
    if (!offset) {
-      const utc = correlateAsiair(inputs.frames, files, "Z", target);
+      const utcParsed = parseAsiairLogs(files, "Z");
+      const utc = correlateAsiair(inputs.frames, files, "Z", target, utcParsed);
       if (utc.matches.length > correlation.matches.length ||
           (!utc.matches.length && !correlation.matches.length && utc.coveredLights && !correlation.coveredLights)) {
          clock = "UTC, scelto in base alla corrispondenza con i light";
          correlation = utc;
+         parsed = utcParsed;
       }
    }
-   return { ...correlation, sources, errors, clock };
+   return { ...correlation, sources, errors, clock, parsed };
 }
 
-function makeReports(image, masters, inputs, stats, subject, details, acquisition, asiair) {
+function parseWeatherCSV(content) {
+   const rows = new Map();
+   let columns = null;
+   let separator = ",";
+   const fields = (line, sep) => {
+      const values = [];
+      let field = "", quoted = false;
+      for (let i = 0; i < line.length; ++i) {
+         const c = line[i];
+         if (c === '"') {
+            if (quoted && line[i + 1] === '"') { field += c; ++i; }
+            else quoted = !quoted;
+         } else if (c === sep && !quoted) { values.push(field.trim()); field = ""; }
+         else field += c;
+      }
+      values.push(field.trim());
+      return values;
+   };
+   for (const raw of content.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+      if (!columns) {
+         for (const sep of [",", ";", "\t"]) {
+            const headers = fields(raw, sep);
+            const index = headers.findIndex(h => /^(?:timestamp|time|datetime|date(?:[ _]time)?)(?:\s*\[.*\]|\s*\(.*\))?$/i.test(h));
+            if (index < 0 || headers.length < 2) continue;
+            const locate = pattern => headers.findIndex(h => pattern.test(h));
+            const temperature = locate(/^(?:air )?temperature\b(?!.*(?:soil|dew|fahrenheit|\bK\b))/i);
+            const humidity = locate(/relative humidity/i);
+            const clouds = locate(/(?:total cloud cover|^cloud cover(?: total)?\s*(?:\[|\(|$))/i);
+            const wind = locate(/^wind speed\b(?!.*gust)/i);
+            if ([temperature, humidity, clouds, wind].every(i => i < 0)) continue;
+            columns = { index, temperature, humidity, clouds, wind,
+               windFactor: wind >= 0 && /(?:m\/s|m s-1)/i.test(headers[wind]) ? 3.6 : 1 };
+            separator = sep;
+            break;
+         }
+         continue;
+      }
+      const values = fields(raw, separator);
+      let stamp = values[columns.index] || "";
+      stamp = stamp.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})$/, "$1-$2-$3T$4:$5:00Z");
+      stamp = stamp.replace(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(Z?)$/, "$1T$2:00$3");
+      const time = fitsTime(stamp);
+      if (!Number.isFinite(time)) continue;
+      const reading = {};
+      for (const key of ["temperature", "humidity", "clouds", "wind"]) {
+         const value = values[columns[key]];
+         if (!value || columns[key] < 0) continue;
+         const n = Number(value.replace(",", "."));
+         if (!Number.isFinite(n)) continue;
+         if (key === "temperature" && (n < -100 || n > 65)) continue;
+         if ((key === "humidity" || key === "clouds") && (n < 0 || n > 100)) continue;
+         if (key === "wind" && n < 0) continue;
+         reading[key] = key === "wind" ? n * columns.windFactor : n;
+      }
+      if (Object.keys(reading).length) rows.set(time, reading);
+   }
+   if (!rows.size) throw new Error("Nessun dato meteo orario riconosciuto nel CSV.");
+   return rows;
+}
+
+function loadWeather(path) {
+   if (!line(path)) return { rows: new Map(), status: "Meteo: nessun CSV selezionato" };
+   try {
+      const rows = parseWeatherCSV(File.readTextFile(path));
+      return { rows, status: "Meteo meteoblue history+ (UTC): " + rows.size + " righe lette · " + path };
+   } catch (error) {
+      return { rows: new Map(), status: "Meteo: " + error };
+   }
+}
+
+function sessionDate(time, offset, fallback) {
+   if (!Number.isFinite(time)) return validDate(fallback);
+   const d = new Date(time);
+   let minutes = -d.getTimezoneOffset();
+   if (offset === "Z") minutes = 0;
+   else if (offset) minutes = (offset[0] === "-" ? -1 : 1) * (Number(offset.slice(1, 3)) * 60 + Number(offset.slice(4)));
+   return new Date(time + (minutes - 720) * 60000).toISOString().slice(0, 10);
+}
+
+function buildSessions(frames, filterIds, offset, asiair, target, weatherRows) {
+   const bins = new Map(), dates = new Map();
+   const starts = new Map(asiair ? asiair.matches.map(match => [match.frame, match.start]) : []);
+   for (const [key, frame] of frames) {
+      if (!frame.m || !unitValue(frame.m.exposure, 0.0001, 999999.9999, 4)) continue;
+      let start = fitsTime(frame.m.date);
+      if (!Number.isFinite(start)) start = starts.get(frame.path);
+      const date = sessionDate(start, offset, frame.m.date);
+      dates.set(frame.path, date);
+      if (!bins.has(date)) bins.set(date, { date, frames: new Map(), hours: new Set(), timed: 0 });
+      const bin = bins.get(date);
+      bin.frames.set(key, frame);
+      if (Number.isFinite(start)) {
+         ++bin.timed;
+         const end = start + Number(frame.m.exposure) * 1000;
+         for (let hour = Math.floor(start / 3600000) * 3600000; hour < end; hour += 3600000)
+            bin.hours.add(hour);
+      }
+   }
+   const sessions = [...bins.values()].sort((a, b) => (a.date || "9999").localeCompare(b.date || "9999"));
+   for (const session of sessions) {
+      session.stats = summarize(session.frames, filterIds, dates);
+      session.guide = asiair && asiair.parsed ? correlateAsiair(session.frames, [], "", target, asiair.parsed) : null;
+      session.weather = [...session.hours].filter(hour => weatherRows.has(hour)).map(hour => weatherRows.get(hour));
+   }
+   return { sessions, dates };
+}
+
+function sessionDescription(session) {
+   const lines = ["**" + (session.date ? "Night of " + session.date : "Undated exposures") + "**"];
+   const groups = new Map();
+   for (const group of session.stats.groups) {
+      const label = (group.filterName ? group.filterName + ", " : "") + group.row[2] + " s";
+      groups.set(label, (groups.get(label) || 0) + group.count);
+   }
+   lines.push("- " + [...groups].map(([label, count]) => count + " \u00d7 " + label).join("; "));
+   lines.push("- Integration: " + formatTime(session.stats.duration) + " (" + session.stats.count + " light frames)");
+   if (session.timed < session.stats.count)
+      lines.push("- Exposure time of day available for " + session.timed + " of " + session.stats.count + " lights.");
+   const guide = session.guide;
+   if (guide && guide.valid)
+      lines.push("- Guiding RMS: " + guide.total.toFixed(2) + "\u2033 (RA " + guide.ra.toFixed(2) + "\u2033, Dec " + guide.dec.toFixed(2) + "\u2033; " + guide.valid + " samples across " + guide.coveredLights + " lights)");
+   if (guide && guide.dropped) lines.push("- Dropped guide frames: " + guide.dropped);
+   if (guide && guide.dithers) lines.push("- Dither events: " + guide.dithers);
+   if (session.weather.length) {
+      const facts = [];
+      for (const [key, label, unit] of [["temperature", "temperature", "\u00b0C"], ["humidity", "relative humidity", "%"], ["clouds", "cloud cover", "%"], ["wind", "wind speed", "km/h"]]) {
+         const values = session.weather.map(row => row[key]).filter(Number.isFinite);
+         if (!values.length) continue;
+         const mean = values.reduce((a, b) => a + b, 0) / values.length;
+         facts.push(label + " " + mean.toFixed(1) + " " + unit + (values.length < session.weather.length ? " (" + values.length + " hours)" : ""));
+      }
+      lines.push("- Weather (meteoblue history+, modelled hourly averages): " + facts.join(", ") + ". Coverage: " + session.weather.length + " of " + session.hours.size + " acquisition hours.");
+   }
+   return lines.join("\n");
+}
+
+function makeReports(image, masters, inputs, stats, subject, details, acquisition, asiair, sessions = [], weatherStatus = "") {
    const target = line(subject) || line(image.m.object);
    const version = [CoreApplication.versionMajor, CoreApplication.versionMinor,
       CoreApplication.versionRelease].join(".") + "-" + CoreApplication.versionRevision;
@@ -1257,12 +1403,14 @@ function makeReports(image, masters, inputs, stats, subject, details, acquisitio
          detail.push(new Date(match.start).toISOString() + " | " + match.frame + " | " + match.log);
    }
 
+   detail.push("", "SESSIONI DI ACQUISIZIONE (data della sera locale)", weatherStatus,
+      ...sessions.map(sessionDescription));
    const csv = ["date,filter,number,duration,iso,binning,gain,sensorCooling"];
    for (const group of stats.groups) {
       const [date, filter, duration, iso, binning, gain, cooling] = group.row;
       csv.push([date, filter, group.count, duration, iso, binning, gain, cooling].join(","));
    }
-   return { post: makePost(image, stats, target, details, acquisition || {}, asiair), detail: detail.join("\n") + "\n",
+   return { post: makePost(image, stats, target, details, acquisition || {}, asiair, sessions), detail: detail.join("\n") + "\n",
             csv: stats.count ? csv.join("\r\n") + "\r\n" : "" };
 }
 
@@ -1309,12 +1457,17 @@ function prepareReport(view, options) {
 
 function exportReport(view, options, output) {
    const { image, masters, inputs, name, asiair, acquisition } = prepareReport(view, options);
-   const stats = summarize(inputs.frames, options.filterIds);
+   const weather = loadWeather(options.weatherFile);
+   const { sessions, dates } = buildSessions(inputs.frames, options.filterIds,
+      asioffset(options.sessionOffset), asiair, name, weather.rows);
+   if (weather.rows.size)
+      weather.status += " | Sessioni con meteo abbinato: " + sessions.filter(session => session.weather.length).length;
+   const stats = summarize(inputs.frames, options.filterIds, dates);
    const catalog = options.autoCatalog === false ? { details: options.details || {}, status: "" } :
       objectDetailsFor(name, options.details || {});
    const overrides = Object.fromEntries(Object.entries(options.acquisition || {}).filter(([, value]) => line(value)));
    const reports = makeReports(image, masters, inputs, stats, options.subject || name, catalog.details,
-      { ...acquisition, ...overrides }, asiair);
+      { ...acquisition, ...overrides }, asiair, sessions, weather.status);
    if (catalog.status)
       reports.detail += "\nCATALOGO ASTRONOMICO · " + catalog.status + "\n";
    for (const log of options.logs || []) {
@@ -1334,7 +1487,7 @@ function exportReport(view, options, output) {
    File.writeFile(folder + "/Dettaglio-locale.txt", ByteArray.stringToUTF8(reports.detail));
    if (reports.csv)
       File.writeFile(folder + "/Acquisizioni-AstroBin.csv", ByteArray.stringToUTF8(reports.csv));
-   return { folder, stats, catalogStatus: catalog.status, asiair };
+   return { folder, stats, catalogStatus: catalog.status, asiair, sessions, weatherStatus: weather.status };
 }
 
 function filesIn(directory, mask, directories) {
@@ -1671,7 +1824,8 @@ class ExportDialog extends Dialog {
       const currentOptions = () => ({
          masters: this.masters, manual: this.manual, logs: this.logs, subject: line(subject.text) !== draft.autoSubject ? subject.text : "",
          details: draft.details, acquisition: draft.acquisition, asiairFolder: this.asiairFolder,
-         asiairOffset: asiairOffset.text, workingFolder: this.folder
+         asiairOffset: asiairOffset.text, workingFolder: this.folder,
+         sessionOffset: sessionOffset.text, weatherFile: weatherFile.text
       });
 
       const objectStatus = new Label(this);
@@ -1758,6 +1912,21 @@ class ExportDialog extends Dialog {
             asiairButton.toolTip = this.asiairFolder;
          }
       };
+      const sessionOffset = new Edit(this);
+      sessionOffset.toolTip = "Fuso del luogo di ripresa. Vuoto usa il fuso locale del PC; per altri luoghi indica +01:00, +02:00 o Z. La notte va da mezzogiorno a mezzogiorno.";
+      const weatherFile = new Edit(this);
+      weatherFile.toolTip = "CSV orario meteoblue history+ per il luogo di ripresa, orari UTC, temperatura °C, umidità e nuvole %, vento km/h o m/s. Facoltativo.";
+      const weatherButton = new PushButton(this);
+      weatherButton.text = "CSV meteoblue…";
+      weatherButton.onClick = () => {
+         const files = selectFiles("Scegli il CSV orario meteoblue (UTC)", [["CSV", ".csv"]]);
+         if (files && files.length)
+            weatherFile.text = files[0];
+      };
+      const weatherRow = new HorizontalSizer;
+      weatherRow.spacing = 6;
+      weatherRow.add(weatherFile, 1);
+      weatherRow.add(weatherButton);
       const status = new Label(this);
       const folderButton = new PushButton(this);
       folderButton.text = "Cartella di lavoro…";
@@ -1897,6 +2066,8 @@ class ExportDialog extends Dialog {
             const summary = ["Report salvato in", result.folder, "",
                "Light esportati nel CSV: " + result.stats.count,
                "Light esclusi: " + result.stats.failures.length,
+               "Sessioni: " + result.sessions.length,
+               result.weatherStatus,
                "Catalogo: " + result.catalogStatus];
             if (result.asiair)
                summary.push("Log ASIAIR/PHD2 letti: " + result.asiair.sources.length,
@@ -1938,6 +2109,8 @@ class ExportDialog extends Dialog {
                             [["Log e ProcessContainer", ".log", ".txt", ".xpsm"]]));
       this.sizer.add(formRow(this, "", asiairButton));
       this.sizer.add(formRow(this, "Fuso dei log ASIAIR", asiairOffset));
+      this.sizer.add(formRow(this, "Fuso delle sessioni", sessionOffset));
+      this.sizer.add(formRow(this, "Meteo (facoltativo)", weatherRow));
       this.sizer.add(formRow(this, "ID filtri AstroBin", filterIds));
       this.sizer.add(actions);
       this.adjustToContents();
