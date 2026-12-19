@@ -2,14 +2,14 @@
 #feature-id Utilities > AstroBin Export
 #feature-icon AstroBinExport.svg
 #feature-info Esporta la scheda AstroBin, le acquisizioni CSV e i dati di ripresa e guida.
-#define VERSION "1.2.0"
+#define VERSION "1.2.1"
 #include <pjsr/StdButton.jsh>
 #include <pjsr/StdIcon.jsh>
 
 (function () {
 "use strict";
 
-const title = "AstroBin Export 1.2.0";
+const title = "AstroBin Export 1.2.1";
 const imageFilters = [["Light FITS e XISF", ".fit", ".fits", ".fts", ".xisf"]];
 const fields = {
    object: [["Observation:Object:Name"], ["OBJECT"]],
@@ -2176,7 +2176,7 @@ class ExportDialog extends Dialog {
       sessionOffset.toolTip = "Fuso del luogo di ripresa. Vuoto usa il fuso locale del PC; per altri luoghi indica +01:00, +02:00 o Z. La notte va da mezzogiorno a mezzogiorno.";
       const weatherKey = new Edit(this);
       weatherKey.passwordMode = true;
-      weatherKey.text = typeof getEnvironmentVariable === "function" ? textValue(getEnvironmentVariable("METEOBLUE_API_KEY")) : "";
+      weatherKey.text = textValue(System.getEnvironmentVariable("METEOBLUE_API_KEY"));
       weatherKey.toolTip = "Chiave personale abilitata a meteoblue History API. Non viene salvata nei report. Vuoto: import CSV facoltativo.";
       const weatherSite = new Edit(this);
       weatherSite.toolTip = "Latitudine, longitudine geografiche del luogo di ripresa (non RA/Dec). Vuoto: lette automaticamente da light, master o immagine.";
