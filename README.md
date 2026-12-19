@@ -14,7 +14,7 @@ Requires PixInsight 1.9.6 with the V8 JavaScript runtime. Tested on Windows; the
 3. Run Resources → Updates → Check for Updates, select AstroBin Export, and apply the update.
 4. Restart PixInsight, then open Script → Utilities → AstroBin Export.
 
-Version 1.2.3 is an unsigned release. PixInsight may ask you to confirm installation or execution under its unsigned repository and script settings.
+Version 1.2.4 is an unsigned release. PixInsight may ask you to confirm installation or execution under its unsigned repository and script settings.
 
 For manual installation, add the directory containing `AstroBinExport.js` through Script → Feature Scripts.
 
@@ -34,7 +34,7 @@ The post and AstroBin CSV group selected lights by observing night. A night star
 
 ### Automatic or optional meteoblue weather
 
-Enter your personal meteoblue key enabled for the [History API](https://docs.meteoblue.com/en/weather-apis/history-api/overview), or set the `METEOBLUE_API_KEY` environment variable before launching PixInsight. The script requests historical hourly temperature, humidity, total cloud cover and wind speed for the selected exposures. Location is derived from geographic coordinates in the actual light files, master or active image. If unavailable, enter latitude and longitude in decimal degrees in the meteo field. The key is not stored in reports. Requests consume the API allowance associated with the key. If the service is unavailable or the key lacks History API access, the export continues and reports the missing weather data.
+Enter your personal meteoblue key enabled for the [History API](https://docs.meteoblue.com/en/weather-apis/history-api/overview), or set the `METEOBLUE_API_KEY` environment variable before launching PixInsight. The script requests historical hourly temperature, humidity, total cloud cover and wind speed for the selected exposures. The geographic observation location is detected from selected light headers, masters or the active image and displayed in the meteo field. If integration metadata has been lost, the script can recover geographic coordinates from light headers in the working folder without counting those files as integration inputs. The full export checks the selected lights for coordinate consistency. If no geographic location is available, enter latitude and longitude in decimal degrees. The key is not stored in reports. Requests consume the API allowance associated with the key. If the service is unavailable or the key lacks History API access, the export continues and reports the missing weather data.
 
 For manual import, export hourly historical weather for your observing site and dates using [meteoblue history+](https://www.meteoblue.com/en/historyplus) or the [weather archive export](https://www.meteoblue.com/en/weather/archive/export). Include the following morning and choose UTC timestamps, temperature in Celsius, relative humidity and total cloud cover in percent, and wind speed in km/h (m/s is supported when identified in the column header). Select the CSV in the **Meteo (facoltativo)** field. You can clear the field to omit weather.
 
@@ -44,7 +44,7 @@ Use **Copia post AstroBin** in the main dialog to generate the current English d
 
 The output directory contains:
 
-- `Post-AstroBin.txt` — an English object description and acquisition summary, in Markdown.
+- `Post-AstroBin.txt` — an English object description and acquisition summary, in Markdown. The catalog source links, imaging telescope, camera, focal length, guide camera and acquisition control are retained in the local report instead.
 - `Acquisizioni-AstroBin.csv` — acquisition rows in AstroBin's CSV import format, when exposure metadata is available.
 - `Dettaglio-locale.txt` — image and light metadata, data sources and acquisition diagnostics.
 

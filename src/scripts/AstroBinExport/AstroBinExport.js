@@ -2,14 +2,14 @@
 #feature-id Utilities > AstroBin Export
 #feature-icon AstroBinExport.svg
 #feature-info Esporta la scheda AstroBin, le acquisizioni CSV e i dati di ripresa e guida.
-#define VERSION "1.2.3"
+#define VERSION "1.2.4"
 #include <pjsr/StdButton.jsh>
 #include <pjsr/StdIcon.jsh>
 
 (function () {
 "use strict";
 
-const title = "AstroBin Export 1.2.3";
+const title = "AstroBin Export 1.2.4";
 const imageFilters = [["Light FITS e XISF", ".fit", ".fits", ".fts", ".xisf"]];
 const fields = {
    object: [["Observation:Object:Name"], ["OBJECT"]],
@@ -873,7 +873,7 @@ function makePost(image, stats, target, details, acquisition, asiair, sessions =
    const objectFacts = [];
    for (const [key, label] of [
       ["distance", "Distance from Earth"], ["angularSize", "Apparent size"],
-      ["physicalSize", "Physical size"], ["composition", "Composition and emission"], ["sources", "Sources"]
+      ["physicalSize", "Physical size"], ["composition", "Composition and emission"]
    ]) {
       const value = line(details[key]);
       if (value) {
@@ -908,19 +908,13 @@ function makePost(image, stats, target, details, acquisition, asiair, sessions =
       if (value)
          equipment.push("- **" + label + ":** " + value);
    };
-   add("Imaging telescope", line(acquisition.telescope) || distinct("telescope"));
-   add("Imaging camera", line(acquisition.camera) || distinct("camera"));
-   add("Imaging focal length", distinct("focal", " mm"));
    add("Mount", line(acquisition.mount));
    add("Guide scope", line(acquisition.guideScope));
-   add("Guide camera", line(acquisition.guideCamera) || (asiair ? asiair.guideCameras.join(", ") : ""));
    add("Imaging filter", filter);
    const classified = [...new Set((filterOverride ? [filterOverride] : [...headerFilters]).map(filterBand))];
    const bands = classified.filter(Boolean);
    if (bands.length)
       add("Filter band", bands.join(" and ") + (classified.includes("") ? " (other filters unclassified)" : ""));
-   add("Acquisition and guiding control", line(acquisition.control) ||
-      (asiair && asiair.matches.length ? "ASIAIR" : ""));
 
    const exposures = new Map();
    for (const group of stats.groups) {
@@ -1413,6 +1407,39 @@ function observingSite(image, masters, frames, override) {
    return sites[0];
 }
 
+function formatSite(site) {
+   return site ? site.lat.toFixed(6) + ", " + site.lon.toFixed(6) : "";
+}
+
+function projectSite(image, masters, lightPaths, folder, sampled = new Map(), reader = readFrame) {
+   // Sample only the selected acquisition files in the dialog; the full export checks every light.
+   const samplePaths = lightPaths.length ? uniquePaths([lightPaths[0], lightPaths[Math.floor(lightPaths.length / 2)], lightPaths[lightPaths.length - 1]]) : [];
+   const frames = new Map();
+   for (const path of samplePaths) {
+      try { frames.set(path, sampled.get(path) || { m: reader(path) }); }
+      catch (_) { /* A missing metadata file does not prevent other sources from being used. */ }
+   }
+   try {
+      const site = observingSite(image, masters, frames, "");
+      if (site) return { site, source: [...frames.values()].some(frame => frame.m && siteFromMetadata(frame.m)) ? "light selezionati" : "immagine o master" };
+   } catch (error) { return { site: null, source: "", error: String(error) }; }
+   if (!folder || !File.directoryExists(folder)) return { site: null, source: "" };
+   // If integration metadata was lost, use local light headers solely to recover the observing location.
+   const roots = [folder, ...filesIn(folder, "*", true).filter(dir => /^(?:lights?|raw|debayered|calibrated)$/i.test(basename(dir)))];
+   const folders = uniquePaths([...roots, ...roots.slice(1).flatMap(dir => filesIn(dir, "*", true)).slice(0, 20)]);
+   const candidates = uniquePaths(folders.flatMap(dir => ["*.fit", "*.fits", "*.fts", "*.xisf"].flatMap(mask => filesIn(dir, mask, false))))
+      .filter(path => /^light[_. -]/i.test(basename(path)));
+   const regional = new Map();
+   for (const path of uniquePaths(candidates.length ? [candidates[0], candidates[Math.floor(candidates.length / 2)], candidates[candidates.length - 1]] : [])) {
+      try {
+         const m = reader(path);
+         if (!/bias|offset|flat|dark|master/i.test(m.type)) regional.set(path, { m });
+      } catch (_) {}
+   }
+   try { return { site: observingSite(image, [], regional, ""), source: "light della cartella di lavoro" }; }
+   catch (error) { return { site: null, source: "", error: String(error) }; }
+}
+
 const weatherCache = new Map();
 function meteoblueWeather(site, key, sessions, download = catalogGet) {
    const rows = new Map();
@@ -1552,6 +1579,8 @@ function makeReports(image, masters, inputs, stats, subject, details, acquisitio
          detail.push(line(k.name) + " | " + line(k.value) + " | " + line(k.comment));
       detail.push("", "METADATI ACQUISIZIONE E COORDINATE", JSON.stringify(record.m, null, 2), "");
    }
+   if (line(details.sources)) detail.push("FONTI ASTRONOMICHE", line(details.sources), "");
+   detail.push("RIPRESA E GUIDA", JSON.stringify(acquisition || {}, null, 2), "");
    detail.push("SUBFRAME · " + inputs.source, ...inputs.notes);
    if (stats.failures.length)
       detail.push("Light esclusi dal totale e dal CSV · " + stats.failures.length);
@@ -1639,15 +1668,23 @@ function buildReport(view, options) {
    let weather = loadWeather(options.weatherFile);
    const { sessions, dates } = buildSessions(inputs.frames, options.filterIds,
       asioffset(options.sessionOffset), asiair, name, weather.rows);
-   if (!line(options.weatherFile) && line(options.weatherKey)) {
-      try {
-         const site = observingSite(image, masters, inputs.frames, options.weatherSite);
-         if (site) weather = meteoblueWeather(site, line(options.weatherKey), sessions);
-         else weather.status = "Meteo: coordinate del luogo di ripresa mancanti.";
-      } catch (error) { weather.status = "Meteo: " + String(error); }
-   } else if (!line(options.weatherFile)) {
-      weather.status = "Meteo: inserisci una chiave meteoblue History API o un CSV.";
+   let site = null, siteStatus = "";
+   try {
+      site = observingSite(image, masters, inputs.frames, options.weatherSite);
+      if (!site && options.weatherSiteFallback) site = options.weatherSiteFallback;
+      if (!site && options.workingFolder) {
+         const fromFolder = projectSite(image, masters, [], options.workingFolder);
+         site = fromFolder.site;
+         if (fromFolder.error) siteStatus = fromFolder.error;
+      }
+      if (site) siteStatus = "Coordinate GPS rilevate · " + formatSite(site);
+   } catch (error) { siteStatus = String(error); }
+   if (!line(options.weatherFile)) {
+      if (line(options.weatherKey) && site) weather = meteoblueWeather(site, line(options.weatherKey), sessions);
+      else if (!line(options.weatherKey)) weather.status = "Meteo: chiave meteoblue History API necessaria oppure importa un CSV.";
+      else weather.status = "Meteo: coordinate del luogo di ripresa mancanti o discordanti.";
    }
+   if (siteStatus) weather.status += " | " + siteStatus;
    for (const session of sessions) {
       session.weather = [...session.hours].filter(hour => weather.rows.has(hour)).map(hour => weather.rows.get(hour));
       session.weatherSource = weather.source || "meteoblue history+";
@@ -1912,7 +1949,8 @@ function detectProject(view, folder, requestedMasters, targetText) {
       (sourceDirectories.length === 1 ? sourceDirectories[0] : "") ||
       (referencedDirectories.length === 1 ? referencedDirectories[0] : "");
    if (openRecords.length) integration.notes.push("Input recuperati dalla vista integrata aperta: " + openRecords[0].id);
-   return { masters, logs, lights, objectName, workingFolder, openRecords, notes: integration.notes };
+   const weatherLocation = projectSite(image, records.concat(openRecords), lights, workingFolder, sampled);
+   return { masters, logs, lights, objectName, workingFolder, openRecords, weatherLocation, notes: integration.notes };
 }
 
 function showMessage(message, icon) {
@@ -2144,6 +2182,8 @@ class ExportDialog extends Dialog {
       this.folder = "";
       this.autoFolder = "";
       this.asiairFolder = "";
+      this.autoWeatherSite = null;
+      this.autoWeatherText = "";
       this.manualFields = new Set();
 
       const views = new ViewList(this);
@@ -2159,7 +2199,8 @@ class ExportDialog extends Dialog {
          details: draft.details, acquisition: draft.acquisition, asiairFolder: this.asiairFolder,
          asiairOffset: asiairOffset.text, workingFolder: this.folder || this.autoFolder,
          sessionOffset: sessionOffset.text, weatherFile: weatherFile.text,
-         weatherKey: weatherKey.text, weatherSite: weatherSite.text
+         weatherKey: weatherKey.text, weatherSite: line(weatherSite.text) !== this.autoWeatherText ? weatherSite.text : "",
+         weatherSiteFallback: this.autoWeatherSite
       });
 
       const objectStatus = new Label(this);
@@ -2315,7 +2356,7 @@ class ExportDialog extends Dialog {
             this[prop] = paths;
             this.manualFields.add(prop);
             selectors[prop](paths);
-            if (prop === "masters")
+            if (prop === "masters" || prop === "manual")
                refresh();
          };
          button.onClick = () => {
@@ -2350,10 +2391,15 @@ class ExportDialog extends Dialog {
             this.autoFolder = detected.workingFolder || this.autoFolder;
             const effectiveFolder = this.folder || this.autoFolder;
             if (!view.isNull) {
-               const site = siteFromMetadata(viewMetadata(view)) ||
-                  (detected.openRecords || []).map(record => siteFromMetadata(record.m)).find(Boolean);
-               weatherSite.toolTip = site ? "Coordinate rilevate nell’immagine: " + site.lat + ", " + site.lon + ". Vuoto = automatico." :
-                  "Latitudine, longitudine. Vuoto: cercate automaticamente nei light/master.";
+               const location = this.manualFields.has("manual") && this.manual.length ?
+                  projectSite({ m: viewMetadata(view) }, [], this.manual, effectiveFolder) :
+                  detected.weatherLocation || { site: null, source: "" };
+               const canUpdate = !line(weatherSite.text) || line(weatherSite.text) === this.autoWeatherText;
+               this.autoWeatherSite = location.site;
+               this.autoWeatherText = formatSite(location.site);
+               if (canUpdate) weatherSite.text = this.autoWeatherText;
+               weatherSite.toolTip = location.site ? "GPS rilevato da " + location.source + ". Puoi correggere le coordinate geografiche." :
+                  location.error || "Latitudine, longitudine. Vuoto: cercate automaticamente nei light/master/cartella.";
             }
             folderButton.text = effectiveFolder ? "Cartella · " + basename(effectiveFolder) : "Cartella di lavoro…";
             folderButton.toolTip = effectiveFolder || "Seleziona cartella di lavoro";
@@ -2406,6 +2452,8 @@ class ExportDialog extends Dialog {
          this.folder = this.autoFolder = this.asiairFolder = "";
          asiairButton.text = "Cartella log ASIAIR…";
          weatherSite.text = "";
+         this.autoWeatherSite = null;
+         this.autoWeatherText = "";
          catalogTimer.stop();
          subject.text = view.isNull ? "" : catalogName(viewMetadata(view).object) || catalogIdentifier(view.id) || openMasterSubject(view);
          objectButton.enabled = acquisitionButton.enabled = !view.isNull;
