@@ -14,7 +14,7 @@ Requires PixInsight 1.9.6 with the V8 JavaScript runtime. Tested on Windows; the
 3. Run Resources → Updates → Check for Updates, select AstroBin Export, and apply the update.
 4. Restart PixInsight, then open Script → Utilities → AstroBin Export.
 
-Version 1.2.1 is an unsigned release. PixInsight may ask you to confirm installation or execution under its unsigned repository and script settings.
+Version 1.2.2 is an unsigned release. PixInsight may ask you to confirm installation or execution under its unsigned repository and script settings.
 
 For manual installation, add the directory containing `AstroBinExport.js` through Script → Feature Scripts.
 
@@ -22,7 +22,7 @@ For manual installation, add the directory containing `AstroBinExport.js` throug
 
 Select the final image. If the view has an astrometric solution, the script reads the celestial footprint using PixInsight and queries OpenNGC for extended objects in the field. A matching metadata identifier is preferred among the candidates; otherwise the proposed subject uses object extent and proximity to the image center. Review the suggested target, especially for wide fields with multiple objects. If no candidate is available, the script falls back to the existing image, master and light metadata.
 
-The working folder is derived from the active image file path, including its Windows drive, or from associated masters and integration paths for unsaved images when available. It is displayed in the main dialog. Use the folder picker to override it.
+The working folder is derived from the active image file path, including its Windows drive, or from associated masters and integration paths for unsaved images when available. For restored PixInsight projects, the script also uses the original XISF resource URL and compatible integrated views already open in the workspace. The PixInsight console reports the selected view and detected master, light and WBPP log counts. It is displayed in the main dialog. Use the folder picker to override it.
 
 The script tries to retrieve the enabled light frames from the integration history of the relevant master. You can also select the exact light files manually. For Drizzle or missing integration history, select the lights used by the final integration.
 

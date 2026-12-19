@@ -2,14 +2,14 @@
 #feature-id Utilities > AstroBin Export
 #feature-icon AstroBinExport.svg
 #feature-info Esporta la scheda AstroBin, le acquisizioni CSV e i dati di ripresa e guida.
-#define VERSION "1.2.1"
+#define VERSION "1.2.2"
 #include <pjsr/StdButton.jsh>
 #include <pjsr/StdIcon.jsh>
 
 (function () {
 "use strict";
 
-const title = "AstroBin Export 1.2.1";
+const title = "AstroBin Export 1.2.2";
 const imageFilters = [["Light FITS e XISF", ".fit", ".fits", ".fts", ".xisf"]];
 const fields = {
    object: [["Observation:Object:Name"], ["OBJECT"]],
@@ -131,6 +131,20 @@ function viewMetadata(view) {
    return readMetadata(view.window.keywords || [], id => view.hasProperty(id) ? view.propertyValue(id) : null);
 }
 
+function sourceFileOf(view) {
+   const path = textValue(view.window.filePath);
+   if (path && File.exists(path)) return path;
+   try {
+      if (!view.hasProperty("XISF:ResourceURL")) return path;
+      const url = textValue(view.propertyValue("XISF:ResourceURL"));
+      if (!/^file:\/\//i.test(url)) return path;
+      let local = decodeURIComponent(url.slice(7));
+      if (/^\/[a-z]:\//i.test(local)) local = local.slice(1);
+      else if (!local.startsWith("/")) local = "//" + local;
+      return File.exists(local) ? local : path;
+   } catch (_) { return path; }
+}
+
 function inspectView(view, detailed = true) {
    const window = view.window;
    const tables = [];
@@ -157,6 +171,7 @@ function inspectView(view, detailed = true) {
    return {
       id: view.id,
       file: window.filePath,
+      sourceFile: sourceFileOf(view),
       dimensions: img.width + " × " + img.height + " px · " + img.numberOfChannels + " canali",
       astrometry: detailed ? window.astrometricSolutionSummary() : "",
       keywords, m, integration: tables.pop()
@@ -167,6 +182,13 @@ function inspectMaster(path, detailed = true) {
    const existing = ImageWindow.windowByFilePath(path);
    if (existing && !existing.isNull)
       return inspectView(existing.mainView, detailed);
+   for (const window of ImageWindow.openWindows) {
+      const source = sourceFileOf(window.mainView);
+      if (source && pathKey(source) === pathKey(path)) {
+         const record = inspectView(window.mainView, detailed);
+         if (record.integration && record.integration.paths.length) return record;
+      }
+   }
    const opened = ImageWindow.open(path, "", "non-interactive single-image", true);
    try {
       if (!opened.length)
@@ -662,9 +684,12 @@ function openMasterSubject(view) {
       if (window.mainView.id === view.id)
          continue;
       const metadata = viewMetadata(window.mainView);
-      if (!metadata.object)
-         continue;
-      const master = /^master[\s_-]*light/i.test(metadata.type) || (window.filePath && masterName(window.filePath));
+      const name = catalogName(metadata.object) || catalogIdentifier(window.mainView.id);
+      if (!name) continue;
+      metadata.object = name;
+      const sourceFile = sourceFileOf(window.mainView);
+      const master = /^master[\s_-]*light/i.test(metadata.type) || (sourceFile && masterName(sourceFile)) ||
+         window.mainView.hasProperty("PCL:Signature:Integration");
       const source = window.mainView.image;
       const sameSize = source.width === image.width && source.height === image.height;
       const validCenters = [final.ra, final.dec, metadata.ra, metadata.dec].every(value => numeric(value) !== null);
@@ -1518,6 +1543,8 @@ function makeReports(image, masters, inputs, stats, subject, details, acquisitio
    for (const record of records.values()) {
       detail.push("IMMAGINE " + record.id, record.file || "(vista non salvata)", record.dimensions,
                   "");
+      if (record.sourceFile && record.sourceFile !== record.file)
+         detail.push("Origine XISF · " + record.sourceFile, "");
       if (record.astrometry)
          detail.push("SOLUZIONE ASTROMETRICA", record.astrometry.trim(), "");
       detail.push("KEYWORD FITS");
@@ -1588,12 +1615,14 @@ function autoAcquisition(image, inputs, asiair) {
 function prepareReport(view, options) {
    const image = inspectView(view);
    const masters = options.masters.map(path => inspectMaster(path));
+   if (!masters.length && options.openRecords && options.openRecords.length)
+      masters.push(...options.openRecords);
    const inputs = readInputs(image, masters, options.manual);
    const fallback = findObject(image, masters, inputs.frames, options.subject, openMasterSubject(view));
    const solved = !line(options.subject) && options.autoCatalog !== false ? identifySolvedObject(view, fallback) : { name: "" };
    const name = line(options.subject) || solved.name || fallback;
    const asiair = asiairReport(options.asiairFolder, asioffset(options.asiairOffset), inputs, name,
-      asiairLocations(image, inputs, options.workingFolder));
+      asiairLocations({ file: image.sourceFile || image.file }, inputs, options.workingFolder));
    if (asiair) {
       for (const match of asiair.matches) {
          const frame = inputs.frames.get(pathKey(match.frame));
@@ -1774,81 +1803,116 @@ function matchingLogs(root, anchors) {
    return nearby.length === 1 ? nearby[0].sort() : [];
 }
 
+function relatedOpenSources(view, target, folder) {
+   const final = viewMetadata(view);
+   const finalCenter = solvedField(view);
+   const candidates = [];
+   for (const window of ImageWindow.openWindows) {
+      const other = window.mainView;
+      if (other.id === view.id) continue;
+      try {
+         const path = sourceFileOf(other);
+         const m = viewMetadata(other);
+         const isMaster = path && masterName(path) || /^master[\s_-]*light/i.test(m.type);
+         const record = inspectView(other, false);
+         if (!isMaster && (!record.integration || !record.integration.paths.length)) continue;
+         const inputPath = record.integration && record.integration.paths.find(p => File.exists(p));
+         const anchor = path && File.exists(path) ? path : inputPath;
+         if (folder && (!anchor || !pathKey(anchor).startsWith(pathKey(folder).replace(/\/$/, "") + "/"))) continue;
+         const otherTarget = targetKey(catalogName(m.object) || catalogIdentifier(other.id));
+         const center = finalCenter && solvedField(other);
+         const sameField = center ? skyDistance(finalCenter.center, center.center) <= Math.max(finalCenter.radius, center.radius) : false;
+         const sameSize = Math.abs(other.image.width - view.image.width) <= 2 &&
+            Math.abs(other.image.height - view.image.height) <= 2;
+         const exact = !!target && otherTarget === target;
+         const conflict = center && !sameField || target && otherTarget && !exact && !sameField;
+         if (conflict) continue;
+         candidates.push({ record, path: path && File.exists(path) && /\.xisf$/i.test(path) ? path : "",
+            target: otherTarget, exact, sameField, sameSize, anchor });
+      } catch (_) { /* A closed or unreadable view cannot provide acquisition evidence. */ }
+   }
+   const supported = candidates.filter(entry => entry.exact || entry.sameField || entry.sameSize);
+   if (supported.length) {
+      const exact = supported.filter(entry => entry.exact || entry.sameField);
+      return exact.length ? exact : supported;
+   }
+   // A single integration source in a workspace with no saved target metadata is a useful candidate.
+   return !target && !finalCenter && !line(final.object) && candidates.length === 1 ? candidates : [];
+}
+
 function detectProject(view, folder, requestedMasters, targetText) {
    const image = inspectView(view, false);
-   const target = targetKey(catalogName(targetText) || catalogName(image.m.object) || openMasterSubject(view));
-   const imageDirectory = image.file ? directoryOf(image.file) : "";
-   const referencedDirectories = uniquePaths((image.integration ? image.integration.paths : [])
-      .slice(0, 20).map(path => directoryOf(path)).filter(Boolean));
+   const targetName = catalogName(targetText) || catalogName(image.m.object) || catalogIdentifier(image.id) || openMasterSubject(view);
+   const target = targetKey(targetName);
+   const imageDirectory = image.sourceFile ? directoryOf(image.sourceFile) : "";
+   const related = requestedMasters === null ? relatedOpenSources(view, target, folder) : [];
+   const sourceRecords = [image, ...related.map(entry => entry.record)];
+   const referencedDirectories = uniquePaths(sourceRecords.flatMap(record =>
+      (record.integration ? record.integration.paths : []).slice(0, 20).map(directoryOf)).filter(Boolean));
+   const sourceDirectories = uniquePaths([imageDirectory, ...related.map(entry => entry.anchor ? directoryOf(entry.anchor) : "")].filter(Boolean));
    const search = folder ? [folder] : uniquePaths([
-      imageDirectory, ...referencedDirectories.flatMap(dir => parentDirectories(dir, 4)),
-      ...parentDirectories(imageDirectory, 3), File.currentWorkingDirectory
+      ...sourceDirectories.flatMap(dir => parentDirectories(dir, 4)),
+      ...referencedDirectories.flatMap(dir => parentDirectories(dir, 4)), File.currentWorkingDirectory
    ].filter(Boolean));
    let masters = requestedMasters || [];
    let roots = [];
-   for (const directory of search) {
-      const found = wbppRoots(directory, folder === directory || imageDirectory === directory);
-      if (found.length) {
-         roots = found;
-         break;
+   // Prefer roots supported by the active image or an associated integration.
+   if (folder || !related.length || sourceDirectories.length === 1) {
+      for (const directory of search) {
+         const found = wbppRoots(directory, folder === directory || imageDirectory === directory);
+         if (found.length) { roots = found; break; }
       }
    }
-
-   if (requestedMasters === null && !image.integration) {
-      const open = ImageWindow.windows.filter(window =>
-         window.mainView.id !== view.id && /\.xisf$/i.test(window.filePath) && File.exists(window.filePath))
-         .flatMap(window => {
-            const m = viewMetadata(window.mainView);
-            return masterName(window.filePath) || /^master[\s_-]*light/i.test(m.type) ||
-               (m.type.toLowerCase().indexOf("master") < 0 && target && targetKey(m.object) === target &&
-                inspectView(window.mainView, false).integration)
-               ? [{ path: window.filePath, target: targetKey(m.object) }] : [];
-         });
-      const searchKeys = new Set(search.map(pathKey));
-      const nearbyOpen = open.filter(entry =>
-         (target && entry.target === target) || searchKeys.has(pathKey(directoryOf(entry.path))) ||
-         roots.some(root => pathKey(entry.path).startsWith(pathKey(root) + "/")));
-      const diskGroups = roots.map(root => {
-         const directories = [root, root + "/master", ...filesIn(root + "/master", "*", true)];
-         return uniquePaths(directories.flatMap(directory => filesIn(directory, "*.xisf", false)
-            .filter(masterName))).flatMap(path => {
-               try {
-                  return [{ path, target: targetKey(readFrame(path, true).object) }];
-               } catch (_) {
-                  return [];
-               }
+   if (requestedMasters === null) {
+      if (image.integration && image.sourceFile && File.exists(image.sourceFile) && masterName(image.sourceFile))
+         masters = [image.sourceFile];
+      else if (!image.integration) {
+         const open = related.filter(entry => entry.path).map(entry => ({ path: entry.path, target: entry.target }));
+         const compatibleOpen = compatibleMasters(open, target);
+         const diskGroups = (compatibleOpen.length ? [] : roots).map(root => {
+            const directories = [root, root + "/master", ...filesIn(root + "/master", "*", true)];
+            return uniquePaths(directories.flatMap(directory => filesIn(directory, "*.xisf", false).filter(masterName))).flatMap(path => {
+               try { return [{ path, target: targetKey(catalogName(readFrame(path, true).object)) }]; }
+               catch (_) { return []; }
             });
-      }).map(group => compatibleMasters(group, target)).filter(group => group.length);
-      const exactGroups = target ? diskGroups.filter(group => group.some(entry => entry.target === target)) : [];
-      const plausible = exactGroups.length ? exactGroups : diskGroups;
-      const available = plausible.length === 1 ? plausible[0] : compatibleMasters(nearbyOpen, target);
-      masters = chooseMasterVariants(available).map(entry => entry.path);
+         }).map(group => compatibleMasters(group, target)).filter(group => group.length);
+         const exactGroups = target ? diskGroups.filter(group => group.some(entry => entry.target === target)) : [];
+         const plausible = exactGroups.length ? exactGroups : diskGroups;
+         // A restored master URL points directly at the source that was open in the project.
+         const available = compatibleOpen.length ? compatibleOpen : plausible.length === 1 ? plausible[0] : [];
+         masters = chooseMasterVariants(available).map(entry => entry.path);
+      }
    }
-
    const records = [];
    for (const path of masters) {
-      try {
-         records.push(inspectMaster(path, false));
-      } catch (_) {
-         // The export reports a manually selected master that cannot be read.
-      }
+      try { records.push(inspectMaster(path, false)); }
+      catch (_) { /* A missing or unreadable master is reported during export. */ }
    }
-   const selectedRoots = uniquePaths(masters.flatMap(path =>
-      parentDirectories(directoryOf(path), 3).filter(dir => File.directoryExists(dir + "/logs")).slice(0, 1)));
+   let openRecords = [];
+   if (requestedMasters === null && !masters.length && !image.integration) {
+      const integrations = related.map(entry => entry.record).filter(record => record.integration && record.integration.paths.length);
+      if (integrations.length === 1) openRecords = integrations;
+   }
+   const selectedRoots = uniquePaths([...masters, ...sourceRecords.map(record => record.sourceFile).filter(Boolean)].flatMap(path =>
+      parentDirectories(directoryOf(path), 4).filter(dir => File.directoryExists(dir + "/logs")).slice(0, 1)));
    const logRoots = selectedRoots.length ? selectedRoots : roots;
-   const logs = logRoots.length === 1 ? matchingLogs(logRoots[0], masters.length ? masters : [image.file]) : [];
-   const integration = collectIntegrationInputs(image, records);
+   const logs = logRoots.length === 1 ? matchingLogs(logRoots[0], masters.length ? masters : [image.sourceFile]) : [];
+   const integration = collectIntegrationInputs(image, records.length ? records : openRecords);
    const lights = uniquePaths(integration.paths);
    const sampled = new Map();
-   if (!catalogName(image.m.object) && !objectNames(records.map(record => record.m)).length)
+   if (!catalogName(image.m.object) && !objectNames(records.concat(openRecords).map(record => record.m)).length)
       for (const path of lights.slice(0, 8))
          try { sampled.set(path, { m: readFrame(path) }); } catch (_) {}
-   const objectName = findObject(image, records, sampled, "", openMasterSubject(view));
+   const relatedNames = [...new Set(related.map(entry => catalogName(entry.record.m.object) || catalogIdentifier(entry.record.id)).filter(Boolean))];
+   const objectName = findObject(image, records.concat(openRecords), sampled, targetText,
+      targetName || (relatedNames.length === 1 ? relatedNames[0] : ""));
    const masterDirectories = uniquePaths(masters.map(directoryOf).filter(Boolean));
-   const workingFolder = imageDirectory || (logRoots.length === 1 ? logRoots[0] : "") ||
+   const workingFolder = folder || (logRoots.length === 1 ? logRoots[0] : "") || imageDirectory ||
       (masterDirectories.length === 1 ? masterDirectories[0] : "") ||
+      (sourceDirectories.length === 1 ? sourceDirectories[0] : "") ||
       (referencedDirectories.length === 1 ? referencedDirectories[0] : "");
-   return { masters, logs, lights, objectName, workingFolder, notes: integration.notes };
+   if (openRecords.length) integration.notes.push("Input recuperati dalla vista integrata aperta: " + openRecords[0].id);
+   return { masters, logs, lights, objectName, workingFolder, openRecords, notes: integration.notes };
 }
 
 function showMessage(message, icon) {
@@ -2056,11 +2120,23 @@ class PostFieldsDialog extends Dialog {
    }
 }
 
+function initialTargetView() {
+   if (Parameters.isViewTarget && Parameters.targetView && !Parameters.targetView.isNull)
+      return Parameters.targetView.window.mainView;
+   const active = ImageWindow.activeWindow;
+   if (active && !active.isNull) return active.mainView;
+   const windows = ImageWindow.openWindows;
+   if (windows.length === 1) return windows[0].mainView;
+   const visible = windows.filter(window => window.visible && !window.iconic);
+   return visible.length === 1 ? visible[0].mainView : null;
+}
+
 class ExportDialog extends Dialog {
-   constructor() {
+   constructor(initialView = initialTargetView()) {
       super();
       this.windowTitle = title;
       this.masters = [];
+      this.openRecords = [];
       this.manual = [];
       this.logs = [];
       const drafts = new Map();
@@ -2072,15 +2148,14 @@ class ExportDialog extends Dialog {
 
       const views = new ViewList(this);
       views.getMainViews();
-      if (!ImageWindow.activeWindow.isNull)
-         views.currentView = ImageWindow.activeWindow.mainView;
+      if (initialView && !initialView.isNull) views.currentView = initialView;
       const subject = new Edit(this);
       subject.toolTip = "Identificazione dal campo astrometrico OpenNGC, poi dai metadati. Verifica e correggi il soggetto se necessario.";
       const filterIds = new Edit(this);
       filterIds.toolTip = "Facoltativo. Scrivi i nomi degli header seguiti dagli ID AstroBin, per esempio Ha=123, OIII=456.";
 
       const currentOptions = () => ({
-         masters: this.masters, manual: this.manual, logs: this.logs, subject: subject.text,
+         masters: this.masters, openRecords: this.openRecords, manual: this.manual, logs: this.logs, subject: subject.text,
          details: draft.details, acquisition: draft.acquisition, asiairFolder: this.asiairFolder,
          asiairOffset: asiairOffset.text, workingFolder: this.folder || this.autoFolder,
          sessionOffset: sessionOffset.text, weatherFile: weatherFile.text,
@@ -2227,12 +2302,13 @@ class ExportDialog extends Dialog {
          clear.text = "Svuota";
          const auto = new PushButton(this);
          auto.text = "Auto";
-         selectors[prop] = paths => {
+         selectors[prop] = (paths, openSources = []) => {
             const edited = this.manualFields.has(prop);
-            count.text = paths.length + " file" + (paths.length ? edited ? " (manuale)" : " (rilevati)" : "");
-            count.toolTip = paths.slice(0, 15).map(basename).join("\n") +
+            count.text = openSources.length ? openSources.length + " vista integrata (rilevata)" :
+               paths.length + " file" + (paths.length ? edited ? " (manuale)" : " (rilevati)" : "");
+            count.toolTip = openSources.length ? openSources.map(record => record.id).join("\n") : paths.slice(0, 15).map(basename).join("\n") +
                (paths.length > 15 ? "\n… e altri " + (paths.length - 15) : "");
-            clear.enabled = paths.length > 0;
+            clear.enabled = paths.length > 0 || openSources.length > 0;
             auto.enabled = edited;
          };
          const setFiles = paths => {
@@ -2262,28 +2338,25 @@ class ExportDialog extends Dialog {
 
       const refresh = () => {
          const view = views.currentView;
-         let detected = { masters: [], logs: [], lights: [], objectName: "" };
+         let detected = { masters: [], logs: [], lights: [], objectName: "", openRecords: [] };
          try {
-            if (!view.isNull)
+            if (!view.isNull) {
+               const source = sourceFileOf(view);
+               if (source) this.autoFolder = directoryOf(source);
                detected = detectProject(view, this.folder,
                   this.manualFields.has("masters") ? this.masters : null,
                   draft && line(subject.text) !== draft.autoSubject ? subject.text : "");
-            this.autoFolder = detected.workingFolder || "";
+            }
+            this.autoFolder = detected.workingFolder || this.autoFolder;
             const effectiveFolder = this.folder || this.autoFolder;
             if (!view.isNull) {
-               const site = siteFromMetadata(viewMetadata(view));
+               const site = siteFromMetadata(viewMetadata(view)) ||
+                  (detected.openRecords || []).map(record => siteFromMetadata(record.m)).find(Boolean);
                weatherSite.toolTip = site ? "Coordinate rilevate nell’immagine: " + site.lat + ", " + site.lon + ". Vuoto = automatico." :
                   "Latitudine, longitudine. Vuoto: cercate automaticamente nei light/master.";
             }
             folderButton.text = effectiveFolder ? "Cartella · " + basename(effectiveFolder) : "Cartella di lavoro…";
             folderButton.toolTip = effectiveFolder || "Seleziona cartella di lavoro";
-            if (draft && line(subject.text) === draft.autoSubject) {
-               const solved = view.isNull ? { name: "", status: "" } : identifySolvedObject(view, detected.objectName || draft.autoSubject);
-               draft.autoSubject = solved.name || detected.objectName || draft.autoSubject;
-               draft.skyStatus = solved.status;
-               subject.text = draft.autoSubject;
-               subject.toolTip = solved.status || "Oggetto dai metadati disponibili.";
-            }
             status.toolTip = detected.notes ? detected.notes.join("\n") : "";
             if (!this.asiairFolder && !view.isNull) {
                const inputPaths = this.manualFields.has("manual") ? this.manual : detected.lights;
@@ -2296,27 +2369,45 @@ class ExportDialog extends Dialog {
                effectiveFolder ? "Cartella di lavoro · " + effectiveFolder :
                "Ricerca dalle immagini aperte e dalla cartella di lavoro.";
          } catch (error) {
-            status.text = "Ricerca incompleta. Puoi selezionare i file a mano.";
+            const effectiveFolder = this.folder || this.autoFolder;
+            folderButton.text = effectiveFolder ? "Cartella · " + basename(effectiveFolder) : "Cartella di lavoro…";
+            folderButton.toolTip = effectiveFolder || "Seleziona cartella di lavoro";
+            status.text = "Ricerca incompleta · " + line(error);
             status.toolTip = String(error);
+            console.warningln("AstroBin Export · " + String(error));
          }
-         if (!this.manualFields.has("masters"))
+         if (draft && line(subject.text) === draft.autoSubject) {
+            const solved = view.isNull ? { name: "", status: "" } : identifySolvedObject(view, detected.objectName || draft.autoSubject);
+            draft.autoSubject = solved.name || detected.objectName || draft.autoSubject;
+            draft.skyStatus = solved.status || (!view.isNull && !view.window.hasAstrometricSolution && detected.objectName ?
+               "Oggetto dai metadati o dalla vista integrata associata" : "");
+            subject.text = draft.autoSubject;
+            subject.toolTip = draft.skyStatus || "Oggetto dai metadati disponibili.";
+         }
+         if (!this.manualFields.has("masters")) {
             this.masters = detected.masters;
+            this.openRecords = detected.openRecords || [];
+         } else this.openRecords = [];
          if (!this.manualFields.has("logs"))
             this.logs = detected.logs;
-         selectors.masters(this.masters);
+         selectors.masters(this.masters, this.openRecords);
          selectors.logs(this.logs);
          selectors.manual(this.manualFields.has("manual") ? this.manual : detected.lights);
+         if (!view.isNull) console.writeln("AstroBin Export · vista " + view.id + " · cartella " +
+            (this.folder || this.autoFolder || "non rilevata") + " · master " + this.masters.length +
+            " · light " + (this.manualFields.has("manual") ? this.manual.length : detected.lights.length) + " · log WBPP " + this.logs.length);
          if (draft)
             scheduleCatalog();
       };
       const viewSelected = view => {
          this.manualFields.clear();
          this.manual = [];
+         this.openRecords = [];
          this.folder = this.autoFolder = this.asiairFolder = "";
          asiairButton.text = "Cartella log ASIAIR…";
          weatherSite.text = "";
          catalogTimer.stop();
-         subject.text = view.isNull ? "" : catalogName(viewMetadata(view).object) || openMasterSubject(view);
+         subject.text = view.isNull ? "" : catalogName(viewMetadata(view).object) || catalogIdentifier(view.id) || openMasterSubject(view);
          objectButton.enabled = acquisitionButton.enabled = !view.isNull;
          if (!view.isNull && !drafts.has(view.id))
             drafts.set(view.id, { details: {}, acquisition: {}, autoSubject: "" });
@@ -2365,6 +2456,7 @@ class ExportDialog extends Dialog {
             const ids = readFilterIds(filterIds.text);
             const directory = new GetDirectoryDialog;
             directory.caption = "Scegli dove salvare il report AstroBin";
+            directory.initialPath = this.folder || this.autoFolder || File.currentWorkingDirectory;
             if (!directory.execute())
                return;
             exportButton.enabled = false;
@@ -2430,5 +2522,5 @@ class ExportDialog extends Dialog {
    }
 }
 
-new ExportDialog().execute();
+new ExportDialog(initialTargetView()).execute();
 })();
