@@ -28,21 +28,22 @@ def main() -> None:
         raise ValueError("Script version is missing.")
     version = version.group(1).decode("ascii")
 
-    members = [SCRIPT, ICON]
+    members = [(SCRIPT, SCRIPT), (ICON, ICON),
+               (Path("LICENSE"), SCRIPT.parent / "LICENSE")]
     if args.signed:
         signature = SCRIPT.with_suffix(".xsgn")
         if not (ROOT / signature).is_file():
             parser.error("Sign the script with PixInsight CodeSign before using --signed.")
-        members.append(signature)
+        members.append((signature, signature))
 
     UPDATES.mkdir(exist_ok=True)
     package = UPDATES / f"AstroBinExport-{version}.zip"
     with ZipFile(package, "w") as archive:
-        for path in members:
-            member = ZipInfo(path.as_posix(), date_time=(2020, 1, 1, 0, 0, 0))
+        for source_path, archive_path in members:
+            member = ZipInfo(archive_path.as_posix(), date_time=(2020, 1, 1, 0, 0, 0))
             member.compress_type = ZIP_DEFLATED
             member.external_attr = 0o644 << 16
-            archive.writestr(member, (ROOT / path).read_bytes(), compress_type=ZIP_DEFLATED, compresslevel=9)
+            archive.writestr(member, (ROOT / source_path).read_bytes(), compress_type=ZIP_DEFLATED, compresslevel=9)
 
     xri = ET.Element("xri", {"version": "1.0"})
     platform = ET.SubElement(xri, "platform", {"os": "all", "arch": "noarch", "version": "1.9.6:1.9.6"})

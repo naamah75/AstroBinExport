@@ -1,6 +1,6 @@
 # AstroBin Export for PixInsight
 
-AstroBin Export creates an acquisition report and an English Markdown description for astrophotography posts. The user interface, report and documentation are in English.
+AstroBin Export creates an acquisition report and an English Markdown description for astrophotography posts. The user interface, report and documentation are in English. Developed by NAAMAH Systems and released under the [MIT License](LICENSE).
 
 ## Install
 
@@ -100,4 +100,4 @@ Run `python build_update.py` from the repository. This creates a ZIP with the Pi
 
 For a signed release, use PixInsight **Script → Development → CodeSign** to sign `src/scripts/AstroBinExport/AstroBinExport.js`; keep the generated `.xsgn` beside it. Run `python build_update.py --signed` to include the signature and generate the package and XRI checksum. Sign `updates/updates.xri` with CodeSign after building, then publish the package and signed index together. Any subsequent change requires a new signature. Keep the protected `.xssk` identity file and its password outside the repository. No special script entitlements are currently used.
 
-This is an independent third-party script. The repository is currently unsigned. No CPD identity has been approved for this project. See the [Certified PixInsight Developer Program Rules](https://pixinsight.com/security/cpd-rules/) and [code-signing documentation](https://pixinsight.com/doc/docs/CodeSigning/CodeSigning.html).
+This is an independent third-party script by NAAMAH Systems. The repository is currently unsigned. The CPD application is awaiting approval. See the [Certified PixInsight Developer Program Rules](https://pixinsight.com/security/cpd-rules/) and [code-signing documentation](https://pixinsight.com/doc/docs/CodeSigning/CodeSigning.html).
