@@ -14,7 +14,7 @@ Requires PixInsight 1.9.6 with the V8 JavaScript runtime. Tested on Windows; the
 3. Run Resources → Updates → Check for Updates, select AstroBin Export, and apply the update.
 4. Restart PixInsight, then open Script → Utilities → AstroBin Export.
 
-Version 1.4.0 is an unsigned release. PixInsight may ask you to confirm installation or execution under its unsigned repository and script settings.
+Version 1.4.0 and its update catalog are signed by NAAMAH Systems (`naamah75`). PixInsight 1.9.6 build 1727 and later include this signing identity. On earlier 1.9.6 builds, install the certified developers database update from **Resources → Updates → Check for Updates** before adding the repository.
 
 For manual installation, add the directory containing `AstroBinExport.js` through Script → Feature Scripts.
 
@@ -100,4 +100,4 @@ Run `python build_update.py` from the repository. This creates a ZIP with the Pi
 
 For a signed release, use PixInsight **Script → Development → CodeSign** to sign `src/scripts/AstroBinExport/AstroBinExport.js`; keep the generated `.xsgn` beside it. Run `python build_update.py --signed` to include the signature and generate the package and XRI checksum. Sign `updates/updates.xri` with CodeSign after building, then publish the package and signed index together. Any subsequent change requires a new signature. Keep the protected `.xssk` identity file and its password outside the repository. No special script entitlements are currently used.
 
-This is an independent third-party script by NAAMAH Systems. The repository is currently unsigned. The CPD application is awaiting approval. See the [Certified PixInsight Developer Program Rules](https://pixinsight.com/security/cpd-rules/) and [code-signing documentation](https://pixinsight.com/doc/docs/CodeSigning/CodeSigning.html).
+This is an independent third-party script by NAAMAH Systems, a Certified PixInsight Developer (`naamah75`). See the [Certified PixInsight Developer Program Rules](https://pixinsight.com/security/cpd-rules/) and [code-signing documentation](https://pixinsight.com/doc/docs/CodeSigning/CodeSigning.html).

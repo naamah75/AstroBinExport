@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+PixInsight XML Code Signature Format - XSGN version 1.0
+Created with PixInsight software - https://pixinsight.com/
+-->
+<xsgn version="1.0" xmlns="http://www.pixinsight.com/xsgn" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.pixinsight.com/xsgn http://pixinsight.com/xsgn/xsgn-1.0.xsd">
+   <CreationTime>2026-12-23T13:19:20.115Z</CreationTime>
+   <Signature version="1.0" scriptId="AstroBinExport" developerId="naamah75">
+      <Timestamp>2026-12-23T13:19:20.115Z</Timestamp>
+      <CodeSignature encoding="Base64">zXa/gaqfID+m+gsxuxXiHVxTfAoyOsgOQvDuAkeg3cOaNoDFrzzsS6lSYhZWyPfyzAFnwgKF3Dp3O3z4++m9AA==</CodeSignature>
+   </Signature>
+</xsgn>

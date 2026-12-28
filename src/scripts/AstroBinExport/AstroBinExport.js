@@ -1,5 +1,5 @@
 #engine v8
-#feature-id Utilities > AstroBin Export
+#feature-id AstroBinExport : Utilities > AstroBin Export
 #feature-icon AstroBinExport.svg
 #feature-info Export AstroBin posts, acquisition CSV files and imaging/guiding reports.
 #define VERSION "1.4.0"
