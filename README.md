@@ -12,9 +12,9 @@ Requires PixInsight 1.9.6 with the V8 JavaScript runtime. Tested on Windows; the
    `https://raw.githubusercontent.com/naamah75/AstroBinExport/main/updates/`
 
 3. Run Resources → Updates → Check for Updates, select AstroBin Export, and apply the update.
-4. Restart PixInsight, then open Script → Utilities → AstroBin Export.
+4. Restart PixInsight, then open Script → NAAMAH Systems → AstroBin Export.
 
-Version 1.4.0 and its update catalog are signed by NAAMAH Systems (`naamah75`). PixInsight 1.9.6 build 1727 and later include this signing identity. On earlier 1.9.6 builds, install the certified developers database update from **Resources → Updates → Check for Updates** before adding the repository.
+Version 1.4.1 and its update catalog are signed by NAAMAH Systems (`naamah75`). PixInsight 1.9.6 build 1727 and later include this signing identity. On earlier 1.9.6 builds, install the certified developers database update from **Resources → Updates → Check for Updates** before adding the repository.
 
 For manual installation, add the directory containing `AstroBinExport.js` through Script → Feature Scripts.
 

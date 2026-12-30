@@ -1,15 +1,15 @@
 #engine v8
-#feature-id AstroBinExport : Utilities > AstroBin Export
+#feature-id AstroBinExport : NAAMAH Systems > AstroBin Export
 #feature-icon AstroBinExport.svg
 #feature-info Export AstroBin posts, acquisition CSV files and imaging/guiding reports.
-#define VERSION "1.4.0"
+#define VERSION "1.4.1"
 #include <pjsr/StdButton.jsh>
 #include <pjsr/StdIcon.jsh>
 
 (function () {
 "use strict";
 
-const title = "AstroBin Export 1.4.0";
+const title = "AstroBin Export 1.4.1";
 const imageFilters = [["FITS and XISF light frames", ".fit", ".fits", ".fts", ".xisf"]];
 const fields = {
    object: [["Observation:Object:Name"], ["OBJECT"]],

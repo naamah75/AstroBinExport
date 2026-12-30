@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <xri version="1.0">
    <platform os="all" arch="noarch" version="1.9.6:1.9.6">
-      <package fileName="AstroBinExport-1.4.0.zip" sha1="414443eb4da13dfccad7080851e5bcf212d09dcc" type="script" releaseDate="20261223">
-         <title>AstroBin Export 1.4.0</title>
+      <package fileName="AstroBinExport-1.4.1.zip" sha1="ad5b78002dfda0dcbc62cf55eafa84549f99c703" type="script" releaseDate="20261230">
+         <title>AstroBin Export 1.4.1</title>
          <description>Astronomical object, acquisition and guiding reports for AstroBin.</description>
       </package>
    </platform>
 </xri>
-<Signature developerId="naamah75" timestamp="2026-12-23T13:21:50.231Z" encoding="Base64">hco9QormzFofVQ1QXff7wCm4CmsC41GDItJF2oqTkhKDff+/zmq50sVIPK0NrojZF6Z3sgsm//ZHF76qhw1sAQ==</Signature>
+<Signature developerId="naamah75" timestamp="2026-12-30T06:24:53.128Z" encoding="Base64">Nm5Taavv8QVfFBNTaa0Hyz9HQn91LOXg9+Ho4+6Xn7qHJ0wxAS/aAGNlt2eDqE1AeFeTQoLYOySfcbSc5oFcCQ==</Signature>
